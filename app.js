@@ -71,7 +71,10 @@ let cancelRequested = false;
 function ensureWorker() {
   if (worker) return worker;
   try {
-    worker = new Worker('worker.js');
+    // ?v= cache-bust: GitHub Pages caches worker.js ~10 min and a hard
+    // reload did not reliably fetch the new copy on 2026-11-27. Bump this
+    // with WORKER_VERSION in worker.js on every worker change.
+    worker = new Worker('worker.js?v=20261127d');
   } catch (e) {
     throw new Error('Web Worker could not start (' + e.message + '). Serve the site over http(s) — file:// will not work.');
   }
@@ -167,7 +170,7 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && jobRunni
     const badge = $('webgpu-badge');
     if (res.webgpu) { badge.textContent = 'WebGPU ready'; badge.classList.add('badge-webgpu'); }
     else { badge.textContent = 'WebGPU unavailable — WASM (slower)'; badge.classList.add('badge-wasm'); }
-    log('Worker ready. WebGPU: ' + res.webgpu + ', backend: ' + res.backend);
+    log('Worker ready. WebGPU: ' + res.webgpu + ', backend: ' + res.backend + ', worker version: ' + (res.version || 'unknown — old cached copy?'));
   } catch (e) {
     $('webgpu-badge').textContent = 'WebGPU check timed out — will check on first job';
     $('webgpu-badge').classList.add('badge-wasm');

@@ -41,6 +41,11 @@ const YOLO_URL = 'https://huggingface.co/ayan4m1/Watermark-Detection-YOLO26-ONNX
 const SAM2_BASE = 'https://huggingface.co/SharpAI/sam2-hiera-tiny-onnx/resolve/main';
 const LAMA_URL = 'https://huggingface.co/othytenk/lama-int4-int8/resolve/main/lama_int4_int8_r4.onnx';
 const IMG = 512, LAT = 64;
+// Bump on every worker.js change, and bump the ?v= query in app.js to match.
+// 2026-11-27 re-test showed the old worker could still be served from the
+// Pages CDN ~10 min after a push, with no way to tell from the UI which copy
+// was running. The ping reply now carries this version and app.js logs it.
+const WORKER_VERSION = '2026-11-27d';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -49,6 +54,11 @@ const CACHE_NAME = 'watermark-remover-moebius-v1';
 let ortLoaded = false;
 let ortError = null;
 let webgpuAvailable = false;
+// Set by the run-level fallback in removeJob: a WebGPU *run* failure
+// (LaMa Add kernel, Moebius numeric throw) is not a session-creation
+// failure, so createSession's fallback never fires for it. Once set, all
+// later sessions are WASM-only and the failed job is retried once.
+let forceWasm = false;
 let cancelled = false;
 let currentJobId = null;
 
@@ -77,7 +87,7 @@ function ensureOrt() {
   ort.env.wasm.numThreads = 1; // not cross-origin isolated: no SharedArrayBuffer, no >1 thread
   ortLoaded = true;
 }
-function providers() { return webgpuAvailable ? ['webgpu', 'wasm'] : ['wasm']; }
+function providers() { if (forceWasm) return ['wasm']; return webgpuAvailable ? ['webgpu', 'wasm'] : ['wasm']; }
 // Human-readable form for a thrown value: ONNX Runtime / WebGPU sometimes
 // throws a bare numeric code (e.g. Moebius failed live 2026-11-27 with just
 // "1844276208", 0x6ded6bf0) instead of an Error, which the UI then showed
@@ -733,14 +743,35 @@ async function removeJob(id, p) {
   const mask512 = resizeMaskNearest(cropMask, cw, ch, IMG, IMG);
   const maskBin = new Float32Array(IMG * IMG);
   for (let p = 0; p < maskBin.length; p++) maskBin[p] = mask512[p];
-  let tile512;
-  if (engine === 'moebius') {
-    await loadMoebius(id);
-    tile512 = await moebiusRun(id, img512, maskBin, { steps: p.steps, guidance: p.guidance, seed: p.seed });
-  } else {
+  // Run-level WebGPU fallback (2026-11-27 re-test): both engines failed
+  // AFTER their sessions were created, during session.run() — LaMa with a
+  // readable "[WebGPU] Kernel Add … Can't perform binary op" error after
+  // ~27s, Moebius with a bare numeric throw that changes every run
+  // (1844276208, then 1876515704, then 2806145384 — not a stable error
+  // code, looks like a thrown pointer/address). createSession's fallback
+  // only covers session *creation*, so it never fired. On a WebGPU run
+  // failure, drop the inpainting sessions, force WASM for all later
+  // sessions, and retry the whole inpaint once. WASM is single-threaded
+  // here (no COOP/COEP on Pages), so Moebius on WASM will be slow — but
+  // slow beats a bare-number failure.
+  const runEngine = async () => {
+    if (engine === 'moebius') {
+      await loadMoebius(id);
+      return moebiusRun(id, img512, maskBin, { steps: p.steps, guidance: p.guidance, seed: p.seed });
+    }
     await loadLama(id);
     progress(id, 'LaMa inpainting', 0, 0);
-    tile512 = await lamaRun(img512, maskBin);
+    return lamaRun(img512, maskBin);
+  };
+  let tile512;
+  try {
+    tile512 = await runEngine();
+  } catch (e) {
+    if (forceWasm) throw new Error(engine + ' failed on WASM too: ' + describeError(e).split('\n')[0]);
+    log(id, engine + ' failed on WebGPU (' + describeError(e).split('\n')[0] + '). Retrying the whole inpaint on WASM — this will be slower.');
+    forceWasm = true;
+    moeEnc = moeDec = moeUnet = null; lamaSession = null;
+    tile512 = await runEngine();
   }
   checkCancel();
   // Tile back to crop size, feathered mask at crop resolution, blend only masked pixels.
@@ -775,7 +806,7 @@ self.onmessage = async (e) => {
     // progress overlay where a slow load is visible and cancellable.
     try {
       const gpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
-      post({ id, type: 'result', webgpu: gpu, isolated: false, backend: gpu ? 'webgpu' : 'wasm' });
+      post({ id, type: 'result', webgpu: gpu, isolated: false, backend: gpu ? 'webgpu' : 'wasm', version: WORKER_VERSION });
     } catch (err) {
       post({ id, type: 'error', message: err.message });
     }
