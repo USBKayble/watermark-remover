@@ -18,6 +18,12 @@
   --radius-sm: 8px;
 }
 * { box-sizing: border-box; }
+/* BUG FIX 2026-11-27: several elements use the `hidden` attribute but also
+   have a CSS `display` (e.g. .progress-overlay { display: grid }, .compare-bar
+   { display: flex }). Author display rules override the browser's built-in
+   [hidden] { display: none }, so the "Working…" progress overlay was visible
+   on page load, stuck at 0% with no job running. This rule restores hidden. */
+[hidden] { display: none !important; }
 html, body { margin: 0; }
 body {
   background: var(--bg);

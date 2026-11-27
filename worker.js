@@ -736,9 +736,16 @@ self.onmessage = async (e) => {
   const type = msg.type;
   if (type === 'cancel') { cancelled = true; return; }
   if (type === 'ping') {
+    // BUG FIX 2026-11-27: ping used to call ensureOrt(), which synchronously
+    // importScripts()s onnxruntime-web from the CDN. If that download was
+    // slow / blocked (e.g. Tracking Prevention on the jsDelivr script), the
+    // ping never resolved and the header badge stayed "Checking WebGPU…"
+    // forever on page load. Ping is now instant and ort-free: it only checks
+    // navigator.gpu. Ort loads lazily on the first real job, inside runJob's
+    // progress overlay where a slow load is visible and cancellable.
     try {
-      ensureOrt();
-      post({ id, type: 'result', webgpu: webgpuAvailable, isolated: false, backend: providers()[0] });
+      const gpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
+      post({ id, type: 'result', webgpu: gpu, isolated: false, backend: gpu ? 'webgpu' : 'wasm' });
     } catch (err) {
       post({ id, type: 'error', message: err.message });
     }

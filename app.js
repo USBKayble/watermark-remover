@@ -155,18 +155,23 @@ $('cancel-btn').addEventListener('click', cancelJob);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && jobRunning) cancelJob(); });
 
 // Ping the worker on load so the WebGPU badge is honest before any job.
+// BUG FIX 2026-11-27: this ping had no timeout, so if the worker / CDN
+// stalled the badge stayed "Checking WebGPU…" forever on page load. Ping is
+// now ort-free in the worker (see worker.js) and times out after 5s here.
 (async () => {
   try {
-    const res = await workerCall('ping', {});
+    const res = await Promise.race([
+      workerCall('ping', {}),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Worker ping timed out after 5s')), 5000)),
+    ]);
     const badge = $('webgpu-badge');
     if (res.webgpu) { badge.textContent = 'WebGPU ready'; badge.classList.add('badge-webgpu'); }
     else { badge.textContent = 'WebGPU unavailable — WASM (slower)'; badge.classList.add('badge-wasm'); }
     log('Worker ready. WebGPU: ' + res.webgpu + ', backend: ' + res.backend);
   } catch (e) {
-    $('webgpu-badge').textContent = 'Worker unavailable';
+    $('webgpu-badge').textContent = 'WebGPU check timed out — will check on first job';
     $('webgpu-badge').classList.add('badge-wasm');
-    setStatus('Background worker failed to start: ' + e.message + ' Serve over http(s) and reload.');
-    log('Worker ping failed: ' + (e.stack || e));
+    log('Worker ping failed/timed out: ' + (e.stack || e));
   }
 })();
 
