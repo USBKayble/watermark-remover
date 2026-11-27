@@ -130,8 +130,8 @@
       <fieldset class="segmented-field">
         <legend>Inpainting engine</legend>
         <div class="segmented" id="engine" role="group" aria-label="Inpainting engine">
-          <button type="button" data-value="moebius" aria-pressed="true" title="Best quality, ~1.27 GB first download">Moebius</button>
-          <button type="button" data-value="lama" aria-pressed="false" title="Fast fallback, ~37 MB">Big-LaMa</button>
+          <button type="button" data-value="moebius" aria-pressed="false" title="Best quality, ~1.27 GB first download — currently broken in-browser (UNet session fails on WebGPU and WASM, 2026-11-27)">Moebius</button>
+          <button type="button" data-value="lama" aria-pressed="true" title="Works — ~37 MB, first run ~80s (WebGPU fails, auto-retries on WASM), ~36s after">Big-LaMa</button>
         </div>
       </fieldset>
       <details class="advanced">
@@ -176,6 +176,7 @@
   <p>Models &amp; licences are listed in <a href="README.md">README.md</a>. This tool is a v1 framework using existing models only — no fine-tuning, no training, no server. Processing runs in a Web Worker, so the page stays responsive.</p>
 </footer>
 
-<script src="app.js"></script>
+<!-- ?v= cache-bust: Pages caches app.js ~10 min; bump with worker version -->
+<script src="app.js?v=20261127d"></script>
 </body>
 </html>
