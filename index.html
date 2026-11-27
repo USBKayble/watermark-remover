@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Watermark Remover — local, in-browser</title>
+<link rel="stylesheet" href="styles.css">
+<!-- onnxruntime-web 1.20.1, same major version as simonw/moebius-web (package.json).
+     Exposes a global `ort`. No other framework is used. -->
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.js"></script>
+</head>
+<body>
+<header>
+  <h1>Watermark Remover</h1>
+  <p class="sub">Runs entirely in your browser. Your image is never uploaded to a server.
+  The only downloads are model weights from Hugging Face (see README).
+  Only use on images you own or have permission to edit.</p>
+</header>
+
+<main>
+  <section id="status-panel" aria-label="Model status">
+    <h2>Model status</h2>
+    <ul id="model-status">
+      <li data-model="yolo">YOLO26 watermark detector <span class="state" data-state>not loaded</span> <span class="detail"></span></li>
+      <li data-model="sam2">SAM2 Tiny — solid-body mask <span class="state" data-state>not loaded</span> <span class="detail"></span></li>
+      <li data-model="moebius">Moebius inpainting (primary) <span class="state" data-state>not loaded</span> <span class="detail"></span></li>
+      <li data-model="lama">Big-LaMa (fallback inpainting) <span class="state" data-state>not loaded</span> <span class="detail"></span></li>
+    </ul>
+    <p id="webgpu-note"></p>
+    <div id="progress-wrap" hidden>
+      <div id="progress-bar" style="width:0%"></div>
+      <span id="progress-label"></span>
+    </div>
+    <p id="status">Idle. Upload an image to start.</p>
+    <pre id="log" aria-label="Log"></pre>
+  </section>
+
+  <section>
+    <h2>1 · Upload</h2>
+    <div id="drop" tabindex="0">
+      <p>Drop an image here, paste one (Ctrl/⌘+V), or <label class="btn">choose a file <input id="file" type="file" accept="image/png,image/jpeg,image/webp" hidden></label></p>
+      <p class="hint">PNG / JPG / WebP. Processed locally, at your original resolution for download.</p>
+    </div>
+    <p id="image-info"></p>
+  </section>
+
+  <section>
+    <h2>2 · Auto-detect</h2>
+    <p>
+      <button id="detect" disabled>Auto-detect watermarks</button>
+      <label>Confidence threshold <input id="threshold" type="range" min="0.2" max="0.9" step="0.05" value="0.5"> <span id="threshold-v">0.50</span></label>
+      <label>Mask type
+        <select id="mask-mode">
+          <option value="auto" selected>Auto (SAM2 for graphics, SAM2 + edge refinement for text)</option>
+          <option value="sam">SAM2 solid-body only</option>
+          <option value="edge">Edge/alpha refinement only (no SAM2)</option>
+        </select>
+      </label>
+    </p>
+    <p class="hint">YOLO26 gives a box. SAM2 then finds the solid body <em>inside</em> that box — the mask is
+    the shape of the logo/graphic, not the rectangle. Text is thin, so it also gets an
+    edge/alpha refinement inside the box. No plain rectangle is ever used as the final mask;
+    if auto-masking fails for a box, brush it in by hand in step 3.</p>
+    <ul id="boxes"></ul>
+  </section>
+
+  <section>
+    <h2>3 · Review mask</h2>
+    <p>
+      <label><input type="checkbox" id="show-mask" checked> Show mask overlay (red)</label>
+      <label>Brush <select id="brush-mode"><option value="add">Add to mask</option><option value="erase">Erase from mask</option></select></label>
+      <label>Brush size <input id="brush-size" type="range" min="4" max="120" value="24"> <span id="brush-size-v">24 px</span></label>
+      <button id="dilate">Dilate mask +2 px</button>
+      <button id="clear-mask">Clear mask</button>
+    </p>
+    <p class="hint">Paint on the image to add or erase mask. Masks are dilated 4–8 px and feathered 2–3 px automatically before inpainting.</p>
+  </section>
+
+  <section>
+    <h2>4 · Remove &amp; 5 · Download</h2>
+    <p>
+      <label>Inpainting engine
+        <select id="engine">
+          <option value="moebius" selected>Moebius (primary, ~1.27 GB first download)</option>
+          <option value="lama">Big-LaMa quantized (fallback, ~37 MB)</option>
+        </select>
+      </label>
+      <label>Steps <input id="steps" type="number" min="10" max="30" value="20"></label>
+      <label>Guidance (CFG) <input id="cfg" type="number" min="1" max="5" step="0.5" value="2.5"></label>
+      <label>Seed <input id="seed" type="number" value="42"></label>
+      <button id="remove" disabled>Remove watermark</button>
+      <button id="remove-again" disabled>Run a second pass</button>
+    </p>
+    <p class="hint">Work is done on a crop around the mask (with padding), at 512×512, and only the
+    masked pixels are pasted back, feathered. The whole image is never upscaled.</p>
+  </section>
+
+  <section id="viewer">
+    <h2>Result</h2>
+    <div id="compare">
+      <canvas id="orig-canvas"></canvas>
+      <canvas id="result-canvas"></canvas>
+      <canvas id="mask-canvas"></canvas>
+      <input id="slider" type="range" min="0" max="100" value="50" aria-label="Before / after slider">
+      <div id="slider-label">← drag: left = original, right = result</div>
+    </div>
+    <p>
+      <button id="download" disabled>Download result PNG (original resolution)</button>
+      <span id="timing"></span>
+    </p>
+  </section>
+</main>
+
+<footer>
+  <p>Models &amp; licences are listed in <a href="README.md">README.md</a>.
+  This tool is a v1 framework using existing models only — no fine-tuning, no training, no server.</p>
+</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
