@@ -78,6 +78,36 @@ function ensureOrt() {
   ortLoaded = true;
 }
 function providers() { return webgpuAvailable ? ['webgpu', 'wasm'] : ['wasm']; }
+// Human-readable form for a thrown value: ONNX Runtime / WebGPU sometimes
+// throws a bare numeric code (e.g. Moebius failed live 2026-11-27 with just
+// "1844276208", 0x6ded6bf0) instead of an Error, which the UI then showed
+// verbatim with no explanation. Always surface code + hex + message.
+function describeError(err) {
+  if (err instanceof Error) return err.message + (err.stack ? '\n' + err.stack.split('\n').slice(0, 3).join('\n') : '');
+  if (typeof err === 'number') return 'ONNX/WebGPU error code ' + err + ' (0x' + err.toString(16) + ') — session creation failed, no message from the runtime';
+  return String(err);
+}
+// Create a session, WebGPU first, WASM on failure. Passing
+// executionProviders: ['webgpu','wasm'] does NOT reliably fall back when
+// WebGPU session creation itself throws (live Moebius failure 2026-11-27:
+// VAE encoder, cached, failed in ~5s with bare code 1844276208, while YOLO
+// and SAM2 had already run fine on WebGPU). So try WebGPU explicitly, log
+// the failure, then retry WASM-only before giving up.
+async function createSession(bytes, opts, label, id) {
+  const ep = (opts && opts.executionProviders) || providers();
+  if (ep.includes('webgpu')) {
+    try {
+      return await ort.InferenceSession.create(bytes, Object.assign({}, opts, { executionProviders: ['webgpu'] }));
+    } catch (e) {
+      log(id, label + ': WebGPU session failed (' + describeError(e).split('\n')[0] + '), falling back to WASM — this will be slower.');
+    }
+  }
+  try {
+    return await ort.InferenceSession.create(bytes, Object.assign({}, opts, { executionProviders: ['wasm'] }));
+  } catch (e2) {
+    throw new Error(label + ' failed on WebGPU and on WASM: ' + describeError(e2).split('\n')[0]);
+  }
+}
 
 // ---------- Cache Storage ----------
 async function loadModelBytes(url, onProgress) {
@@ -271,7 +301,7 @@ async function loadYolo(id) {
   progress(id, 'Loading YOLO26 detector (15 MB)', 0, 0);
   const bytes = await loadModelBytes(YOLO_URL, (l, t) =>
     progress(id, 'Downloading YOLO26', l, t, 'Downloading YOLO26 (' + (l / 1e6).toFixed(1) + '/' + (t / 1e6).toFixed(1) + ' MB)'));
-  yoloSession = await ort.InferenceSession.create(bytes, { executionProviders: providers() });
+  yoloSession = await createSession(bytes, { executionProviders: providers() }, 'YOLO26', id);
   modelStatus(id, 'yolo', 'ready', '15 MB, AGPL-3.0 · ' + providers()[0]);
 }
 function yoloLetterbox(rgba, srcW, srcH) {
@@ -386,16 +416,16 @@ async function loadSam2(id) {
   try {
     const encBytes = await loadModelBytes(SAM2_BASE + '/encoder.with_runtime_opt.ort',
       (l, t) => progress(id, 'Downloading SAM2 encoder', l, t, 'Downloading SAM2 encoder (' + (l / 1e6).toFixed(1) + '/' + (t / 1e6).toFixed(1) + ' MB)'));
-    samEnc = await ort.InferenceSession.create(encBytes, Object.assign({}, opts, { graphOptimizationLevel: 'disabled' }));
+    samEnc = await createSession(encBytes, Object.assign({}, opts, { graphOptimizationLevel: 'disabled' }), 'SAM2 encoder (.ort)', id);
   } catch (e) {
     log(id, 'SAM2 .ort encoder failed, trying encoder.onnx: ' + e.message);
     const encBytes = await loadModelBytes(SAM2_BASE + '/encoder.onnx',
       (l, t) => progress(id, 'Downloading SAM2 encoder.onnx', l, t));
-    samEnc = await ort.InferenceSession.create(encBytes, opts);
+    samEnc = await createSession(encBytes, opts, 'SAM2 encoder', id);
   }
   progress(id, 'Loading SAM2 decoder', 0, 0);
   const decBytes = await loadModelBytes(SAM2_BASE + '/decoder.onnx');
-  samDec = await ort.InferenceSession.create(decBytes, opts);
+  samDec = await createSession(decBytes, opts, 'SAM2 decoder', id);
   modelStatus(id, 'sam2', 'ready', '38.9M params, Apache-2.0 · ' + providers()[0]);
 }
 async function samEncode(rgba, srcW, srcH) {
@@ -538,9 +568,9 @@ async function loadMoebius(id) {
         (fromCache ? label + ' (cached, ' + idx + '/3)' : 'Downloading ' + label + ' (' + idx + '/3)') + ' — ' + (loaded / 1e6).toFixed(1) + '/' + (total / 1e6).toFixed(1) + ' MB'));
     return bytes;
   };
-  moeEnc = await ort.InferenceSession.create(await get('vae_encoder.onnx', 'VAE encoder', 1), opts);
-  moeDec = await ort.InferenceSession.create(await get('vae_decoder.onnx', 'VAE decoder', 2), opts);
-  moeUnet = await ort.InferenceSession.create(await get('unet.onnx', 'UNet', 3), opts);
+  moeEnc = await createSession(await get('vae_encoder.onnx', 'VAE encoder', 1), opts, 'Moebius VAE encoder', id);
+  moeDec = await createSession(await get('vae_decoder.onnx', 'VAE decoder', 2), opts, 'Moebius VAE decoder', id);
+  moeUnet = await createSession(await get('unet.onnx', 'UNet', 3), opts, 'Moebius UNet', id);
   modelStatus(id, 'moebius', 'ready', 'WebGPU/' + ep[0] + ', ~1.27 GB cached');
 }
 function rgbaToCHW(rgba512) {
@@ -646,10 +676,10 @@ async function loadLama(id) {
   modelStatus(id, 'lama', 'loading', '');
   const bytes = await loadModelBytes(LAMA_URL, (l, t) =>
     progress(id, 'Downloading LaMa', l, t, 'Downloading LaMa (' + (l / 1e6).toFixed(1) + '/' + (t / 1e6).toFixed(1) + ' MB)'));
-  lamaSession = await ort.InferenceSession.create(bytes, {
+  lamaSession = await createSession(bytes, {
     executionProviders: providers(),
     extra: { session: { disable_quant_qdq: '1' } },
-  });
+  }, 'Big-LaMa', id);
   modelStatus(id, 'lama', 'ready', '37 MB quantized, Apache-2.0 · ' + providers()[0]);
 }
 async function lamaRun(rgba512, maskBin) {
@@ -774,7 +804,10 @@ self.onmessage = async (e) => {
     post(Object.assign({ id, type: 'result' }, result), transfer);
   } catch (err) {
     const isCancel = err && err.message === '__cancelled__';
-    post({ id, type: 'error', message: isCancel ? 'Cancelled.' : (err && err.message ? err.message : String(err)), cancelled: isCancel });
+    // Use describeError: a bare numeric throw (e.g. 1844276208) would
+    // otherwise reach the UI as just that number, with no explanation.
+    post({ id, type: 'error', message: isCancel ? 'Cancelled.' : describeError(err).split('\n')[0], cancelled: isCancel });
+    log(id, 'Job failed: ' + describeError(err));
   } finally {
     currentJobId = null;
   }
