@@ -1,0 +1,774 @@
+// Watermark Remover — dedicated Web Worker (classic worker, NOT a module worker).
+// ALL model work lives here: YOLO26 detection, SAM2 encode/segment, Moebius
+// DDIM + VAE, Big-LaMa, and the heavy mask math (dilate, edge refinement,
+// crop, paste-back feathering). The main thread keeps only file upload,
+// canvas display, brush painting, the before/after slider and download, so
+// the page stays responsive while a job runs.
+//
+// GitHub Pages sends no COOP/COEP, so self.crossOriginIsolated is false and
+// SharedArrayBuffer is unavailable. This worker does NOT use SAB, does NOT
+// need cross-origin isolation, and does NOT use a coi-serviceworker.
+// WASM therefore runs single-threaded (numThreads = 1); WebGPU is the fast
+// path and needs no SAB. If WebGPU is unavailable inside the worker, the
+// runtime falls back to WASM and the UI says so — it does not crash.
+//
+// Protocol (main <-> worker), all messages are plain objects:
+//   main -> worker: { id, type, payload }  (payload buffers are transferred)
+//     types: 'ping' | 'detect' | 'mask' | 'remove' | 'dilate' | 'cancel'
+//   worker -> main:
+//     { id, type: 'progress', stage, done, total, message }
+//     { id, type: 'log', message }
+//     { id, type: 'model-status', model, state, detail }
+//     { id, type: 'result', ...payload }   (big buffers transferred back)
+//     { id, type: 'error', message, cancelled }
+//   'cancel' sets a cooperative flag; the current job aborts at the next
+//   checkpoint (between DDIM steps / boxes / loop chunks). A job stuck inside
+//   a single onnxruntime session.run() finishes that call first, then aborts.
+//
+// Model URLs, pipeline constants and the YOLO [1,300,6] live fix are kept
+// exactly as in the v1 main-thread code — see README for attributions.
+//   YOLO LIVE FIX 2026-11-27: the ONNX model returns [1,300,6], not the
+//   card's [1,300,5]. 6th column = class id (0 = watermark). Format
+//   detection (centre/size vs corners) is preserved below.
+
+/* global importScripts, ort */
+'use strict';
+
+const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+const ORT_SCRIPT = ORT_CDN + 'ort.webgpu.min.js';
+const MOEBIUS_BASE = 'https://huggingface.co/simonw/Moebius-ONNX/resolve/main';
+const YOLO_URL = 'https://huggingface.co/ayan4m1/Watermark-Detection-YOLO26-ONNX/resolve/main/onnx/model.onnx';
+const SAM2_BASE = 'https://huggingface.co/SharpAI/sam2-hiera-tiny-onnx/resolve/main';
+const LAMA_URL = 'https://huggingface.co/othytenk/lama-int4-int8/resolve/main/lama_int4_int8_r4.onnx';
+const IMG = 512, LAT = 64;
+const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
+const NOISE_OFFSET = 0.0357;
+const HALF_IDS = 10;
+const CACHE_NAME = 'watermark-remover-moebius-v1';
+
+let ortLoaded = false;
+let ortError = null;
+let webgpuAvailable = false;
+let cancelled = false;
+let currentJobId = null;
+
+function post(msg, transfer) { self.postMessage(msg, transfer || []); }
+function log(id, message) { post({ id, type: 'log', message }); }
+function progress(id, stage, done, total, message) {
+  post({ id, type: 'progress', stage, done: done || 0, total: total || 0, message: message || stage });
+}
+function modelStatus(id, model, state, detail) {
+  post({ id, type: 'model-status', model, state, detail: detail || '' });
+}
+function checkCancel() { if (cancelled) throw new Error('__cancelled__'); }
+
+function ensureOrt() {
+  if (ortLoaded) return;
+  if (ortError) throw ortError;
+  try {
+    importScripts(ORT_SCRIPT);
+  } catch (e) {
+    ortError = new Error('onnxruntime-web failed to load from the CDN: ' + (e && e.message ? e.message : e));
+    throw ortError;
+  }
+  // WebGPU inside a worker: available in Chrome/Edge; absent in some browsers.
+  webgpuAvailable = typeof navigator !== 'undefined' && 'gpu' in navigator;
+  ort.env.wasm.wasmPaths = ORT_CDN;
+  ort.env.wasm.numThreads = 1; // not cross-origin isolated: no SharedArrayBuffer, no >1 thread
+  ortLoaded = true;
+}
+function providers() { return webgpuAvailable ? ['webgpu', 'wasm'] : ['wasm']; }
+
+// ---------- Cache Storage ----------
+async function loadModelBytes(url, onProgress) {
+  let cache = null;
+  try { cache = await caches.open(CACHE_NAME); } catch (e) { cache = null; }
+  if (cache) {
+    const hit = await cache.match(url);
+    if (hit) {
+      const buf = await hit.arrayBuffer();
+      onProgress && onProgress(buf.byteLength, buf.byteLength, true);
+      return new Uint8Array(buf);
+    }
+  }
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error('fetch ' + url + ' -> HTTP ' + resp.status);
+  const total = Number(resp.headers.get('content-length')) || 0;
+  const reader = resp.body && resp.body.getReader ? resp.body.getReader() : null;
+  let bytes;
+  if (reader && total > 0) {
+    bytes = new Uint8Array(total);
+    let loaded = 0;
+    for (;;) {
+      checkCancel();
+      const r = await reader.read();
+      if (r.done) break;
+      bytes.set(r.value, loaded);
+      loaded += r.value.length;
+      onProgress && onProgress(loaded, total, false);
+    }
+  } else {
+    bytes = new Uint8Array(await resp.arrayBuffer());
+    onProgress && onProgress(bytes.length, bytes.length, false);
+  }
+  if (cache) {
+    try {
+      await cache.put(url, new Response(bytes.buffer, {
+        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.length) },
+      }));
+    } catch (e) { /* cache failure is non-fatal */ }
+  }
+  return bytes;
+}
+
+// ---------- seeded noise / DDIM (Moebius constants, unchanged) ----------
+function mulberry32(seed) {
+  let s = seed >>> 0;
+  return function () {
+    s |= 0; s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function randn(n, seed) {
+  const rng = mulberry32(seed);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let u = 0, v = 0;
+    while (u === 0) u = rng();
+    while (v === 0) v = rng();
+    out[i] = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  }
+  return out;
+}
+function makeDDIM(numSteps, strength) {
+  strength = strength == null ? 0.99 : strength;
+  const N = 1000, BETA_START = 0.00085, BETA_END = 0.012;
+  const betas = new Float64Array(N);
+  const a = Math.sqrt(BETA_START), b = Math.sqrt(BETA_END);
+  for (let i = 0; i < N; i++) { const s = a + (b - a) * (i / (N - 1)); betas[i] = s * s; }
+  const alphasCumprod = new Float64Array(N);
+  let acc = 1;
+  for (let i = 0; i < N; i++) { acc *= 1 - betas[i]; alphasCumprod[i] = acc; }
+  const stepRatio = Math.floor(N / numSteps);
+  const ts = [];
+  for (let i = 0; i < numSteps; i++) ts.push(Math.round(i * stepRatio));
+  ts.reverse();
+  const initTimestep = Math.min(Math.floor(numSteps * strength), numSteps);
+  const timesteps = ts.slice(Math.max(numSteps - initTimestep, 0));
+  return { alphasCumprod, timesteps };
+}
+function ddimStep(eps, sample, t, prevT, ddim) {
+  const acT = ddim.alphasCumprod[t];
+  const acPrev = prevT >= 0 ? ddim.alphasCumprod[prevT] : 1.0;
+  const sqrtAcT = Math.sqrt(acT), sqrtBetaT = Math.sqrt(1 - acT);
+  const sqrtAcPrev = Math.sqrt(acPrev), sqrtOneMinusAcPrev = Math.sqrt(1 - acPrev);
+  const out = new Float32Array(sample.length);
+  for (let i = 0; i < sample.length; i++) {
+    const predX0 = (sample[i] - sqrtBetaT * eps[i]) / sqrtAcT;
+    out[i] = sqrtAcPrev * predX0 + sqrtOneMinusAcPrev * eps[i];
+  }
+  return out;
+}
+function maskToLatent(maskBin) {
+  const out = new Float32Array(LAT * LAT);
+  const r = IMG / LAT;
+  for (let y = 0; y < LAT; y++) for (let x = 0; x < LAT; x++) {
+    out[y * LAT + x] = maskBin[y * r * IMG + x * r];
+  }
+  return out;
+}
+
+// ---------- typed-array image helpers (no DOM canvas in a worker) ----------
+// Bilinear resize of an RGBA buffer. dst is a fresh Uint8ClampedArray.
+function resizeRGBA(src, srcW, srcH, dstW, dstH) {
+  const dst = new Uint8ClampedArray(dstW * dstH * 4);
+  const sx = srcW / dstW, sy = srcH / dstH;
+  for (let y = 0; y < dstH; y++) {
+    const fy = Math.min(srcH - 1, (y + 0.5) * sy - 0.5);
+    const y0 = Math.max(0, Math.floor(fy)), y1 = Math.min(srcH - 1, y0 + 1);
+    const wy = fy - y0;
+    for (let x = 0; x < dstW; x++) {
+      const fx = Math.min(srcW - 1, (x + 0.5) * sx - 0.5);
+      const x0 = Math.max(0, Math.floor(fx)), x1 = Math.min(srcW - 1, x0 + 1);
+      const wx = fx - x0;
+      const di = (y * dstW + x) * 4;
+      for (let c = 0; c < 4; c++) {
+        const v00 = src[(y0 * srcW + x0) * 4 + c], v01 = src[(y0 * srcW + x1) * 4 + c];
+        const v10 = src[(y1 * srcW + x0) * 4 + c], v11 = src[(y1 * srcW + x1) * 4 + c];
+        dst[di + c] = Math.round((v00 * (1 - wx) + v01 * wx) * (1 - wy) + (v10 * (1 - wx) + v11 * wx) * wy);
+      }
+    }
+    if ((y & 63) === 0) checkCancel();
+  }
+  return dst;
+}
+// Nearest resize of a binary (Uint8 0/1) mask.
+function resizeMaskNearest(src, srcW, srcH, dstW, dstH) {
+  const dst = new Uint8Array(dstW * dstH);
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(srcH - 1, Math.floor(y * srcH / dstH));
+    for (let x = 0; x < dstW; x++) dst[y * dstW + x] = src[sy * srcW + Math.min(srcW - 1, Math.floor(x * srcW / dstW))];
+  }
+  return dst;
+}
+// Separable box blur on a Float32 mask (0..1), radius r. Returns a new array.
+function blurFloat(src, w, h, r) {
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  const k = 2 * r + 1;
+  for (let y = 0; y < h; y++) {
+    let sum = 0;
+    for (let x = -r; x <= r; x++) sum += src[y * w + Math.max(0, Math.min(w - 1, x))];
+    for (let x = 0; x < w; x++) {
+      tmp[y * w + x] = sum / k;
+      sum += src[y * w + Math.min(w - 1, x + r + 1)] - src[y * w + Math.max(0, x - r)];
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let sum = 0;
+    for (let y = -r; y <= r; y++) sum += tmp[Math.max(0, Math.min(h - 1, y)) * w + x];
+    for (let y = 0; y < h; y++) {
+      out[y * w + x] = sum / k;
+      sum += tmp[Math.min(h - 1, y + r + 1) * w + x] - tmp[Math.max(0, y - r) * w + x];
+    }
+  }
+  return out;
+}
+function dilateMask(m, w, h, r) {
+  const src = m.slice();
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (src[y * w + x]) continue;
+      let hit = false;
+      for (let dy = -r; dy <= r && !hit; dy++) for (let dx = -r; dx <= r; dx++) {
+        const px = x + dx, py = y + dy;
+        if (px < 0 || py < 0 || px >= w || py >= h) continue;
+        if (src[py * w + px]) { hit = true; break; }
+      }
+      if (hit) m[y * w + x] = 1;
+    }
+    if ((y & 31) === 0) checkCancel();
+  }
+  return m;
+}
+function maskPixelCount(m) { let n = 0; for (let i = 0; i < m.length; i++) n += m[i]; return n; }
+function maskBBox(m, w, h) {
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (!m[y * w + x]) continue;
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+}
+
+// ---------- YOLO26 ----------
+let yoloSession = null;
+async function loadYolo(id) {
+  if (yoloSession) return;
+  ensureOrt();
+  modelStatus(id, 'yolo', 'loading', '');
+  progress(id, 'Loading YOLO26 detector (15 MB)', 0, 0);
+  const bytes = await loadModelBytes(YOLO_URL, (l, t) =>
+    progress(id, 'Downloading YOLO26', l, t, 'Downloading YOLO26 (' + (l / 1e6).toFixed(1) + '/' + (t / 1e6).toFixed(1) + ' MB)'));
+  yoloSession = await ort.InferenceSession.create(bytes, { executionProviders: providers() });
+  modelStatus(id, 'yolo', 'ready', '15 MB, AGPL-3.0 · ' + providers()[0]);
+}
+function yoloLetterbox(rgba, srcW, srcH) {
+  const SIZE = 640;
+  const scale = Math.min(SIZE / srcW, SIZE / srcH);
+  const w = Math.round(srcW * scale), h = Math.round(srcH * scale);
+  const x = Math.floor((SIZE - w) / 2), y = Math.floor((SIZE - h) / 2);
+  const small = resizeRGBA(rgba, srcW, srcH, w, h);
+  const input = new Float32Array(3 * SIZE * SIZE);
+  const plane = SIZE * SIZE;
+  // Grey 114 padding, Ultralytics convention.
+  for (let p = 0; p < plane; p++) { input[p] = 114 / 255; input[plane + p] = 114 / 255; input[2 * plane + p] = 114 / 255; }
+  for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+    const si = (yy * w + xx) * 4, di = (y + yy) * SIZE + (x + xx);
+    input[di] = small[si] / 255; input[plane + di] = small[si + 1] / 255; input[2 * plane + di] = small[si + 2] / 255;
+  }
+  return { input, rect: { x, y, w, h, scale } };
+}
+async function detectJob(id, p) {
+  await loadYolo(id);
+  const srcW = p.width, srcH = p.height;
+  const rgba = new Uint8ClampedArray(p.image);
+  progress(id, 'Running YOLO26 detection', 0, 0);
+  const { input, rect } = yoloLetterbox(rgba, srcW, srcH);
+  const out = await yoloSession.run({ images: new ort.Tensor('float32', input, [1, 3, 640, 640]) });
+  const key = Object.keys(out)[0];
+  const tensor = out[key];
+  log(id, 'YOLO output "' + key + '" dims=[' + tensor.dims.join(',') + ']');
+  const d = tensor.dims, arr = tensor.data;
+  let cols = 0, rows = [];
+  const readRow = (i, c) => { const r = []; for (let j = 0; j < c; j++) r.push(arr[i * c + j]); return r; };
+  if (d.length === 3 && (d[2] === 5 || d[2] === 6)) {
+    cols = d[2];
+    for (let i = 0; i < d[1]; i++) rows.push(readRow(i, cols));
+  } else if (d.length === 3 && (d[1] === 5 || d[1] === 6)) {
+    cols = d[1]; const n = d[2];
+    for (let i = 0; i < n; i++) { const r = []; for (let j = 0; j < cols; j++) r.push(arr[j * n + i]); rows.push(r); }
+  } else if (d.length === 2 && (d[1] === 5 || d[1] === 6)) {
+    cols = d[1];
+    for (let i = 0; i < d[0]; i++) rows.push(readRow(i, cols));
+  } else {
+    throw new Error('Unexpected YOLO output shape [' + d.join(',') + '] — manual brush is the fallback.');
+  }
+  const topRaw = rows.slice().sort((a, b) => (b[4] || 0) - (a[4] || 0)).slice(0, 3)
+    .map(r => '[' + r.map(v => Number(v).toFixed(3)).join(', ') + ']').join(' ');
+  log(id, 'YOLO rows: ' + cols + ' cols, top scores: ' + topRaw);
+  const SIZE = 640;
+  const toPx = (v) => (v <= 1.5 ? v * SIZE : v);
+  const plausible = (fmt) => {
+    let ok = 0, total = 0;
+    const top = rows.slice().sort((a, b) => (b[4] || 0) - (a[4] || 0)).slice(0, 20);
+    for (const r of top) {
+      const s = r[4];
+      if (s == null) continue;
+      total++;
+      let cx, cy, w, h;
+      if (fmt === 'corners') {
+        const x1 = toPx(r[0]), y1 = toPx(r[1]), x2 = toPx(r[2]), y2 = toPx(r[3]);
+        if (!(x2 > x1 && y2 > y1)) continue;
+        cx = (x1 + x2) / 2; cy = (y1 + y2) / 2; w = x2 - x1; h = y2 - y1;
+      } else {
+        cx = toPx(r[0]); cy = toPx(r[1]); w = toPx(r[2]); h = toPx(r[3]);
+      }
+      if (w > 0 && h > 0 && w <= SIZE && h <= SIZE && cx >= -w / 2 && cx <= SIZE + w / 2 && cy >= -h / 2 && cy <= SIZE + h / 2) ok++;
+    }
+    return total ? ok / total : 0;
+  };
+  const pc = plausible('centre'), pk = plausible('corners');
+  const fmt = pk > pc ? 'corners' : 'centre';
+  log(id, 'YOLO format: ' + fmt + ' (centre ' + pc.toFixed(2) + ' vs corners ' + pk.toFixed(2) + ')');
+  const threshold = p.threshold == null ? 0.5 : p.threshold;
+  const boxes = [];
+  for (const row of rows) {
+    let cx, cy, w, h;
+    if (fmt === 'corners') {
+      const x1 = toPx(row[0]), y1 = toPx(row[1]), x2 = toPx(row[2]), y2 = toPx(row[3]);
+      cx = (x1 + x2) / 2; cy = (y1 + y2) / 2; w = x2 - x1; h = y2 - y1;
+    } else {
+      cx = toPx(row[0]); cy = toPx(row[1]); w = toPx(row[2]); h = toPx(row[3]);
+    }
+    let score = row[4];
+    if (score < 0 || score > 1) score = 1 / (1 + Math.exp(-row[4]));
+    if (!(score >= threshold)) continue;
+    const x = (cx - w / 2 - rect.x) / rect.scale;
+    const y = (cy - h / 2 - rect.y) / rect.scale;
+    boxes.push({ x: Math.max(0, x), y: Math.max(0, y), w: Math.min(srcW, w / rect.scale), h: Math.min(srcH, h / rect.scale), score });
+  }
+  boxes.sort((a, b) => b.score - a.score);
+  const kept = [];
+  for (const b of boxes) {
+    if (kept.some(k => {
+      const ix = Math.max(0, Math.min(b.x + b.w, k.x + k.w) - Math.max(b.x, k.x));
+      const iy = Math.max(0, Math.min(b.y + b.h, k.y + k.h) - Math.max(b.y, k.y));
+      const inter = ix * iy, union = b.w * b.h + k.w * k.h - inter;
+      return union > 0 && inter / union > 0.5;
+    })) continue;
+    kept.push(b);
+  }
+  log(id, 'YOLO found ' + kept.length + ' box(es) above ' + threshold);
+  return { boxes: kept };
+}
+
+// ---------- SAM2 Tiny ----------
+let samEnc = null, samDec = null, samEmbeddings = null, samRect = null;
+const SAM_SIZE = 1024, SAM_MASK = 256;
+const SAM_MEAN = [0.485, 0.456, 0.406], SAM_STD = [0.229, 0.224, 0.225];
+async function loadSam2(id) {
+  if (samEnc && samDec) return;
+  ensureOrt();
+  modelStatus(id, 'sam2', 'loading', '');
+  const opts = { executionProviders: providers() };
+  try {
+    const encBytes = await loadModelBytes(SAM2_BASE + '/encoder.with_runtime_opt.ort',
+      (l, t) => progress(id, 'Downloading SAM2 encoder', l, t, 'Downloading SAM2 encoder (' + (l / 1e6).toFixed(1) + '/' + (t / 1e6).toFixed(1) + ' MB)'));
+    samEnc = await ort.InferenceSession.create(encBytes, Object.assign({}, opts, { graphOptimizationLevel: 'disabled' }));
+  } catch (e) {
+    log(id, 'SAM2 .ort encoder failed, trying encoder.onnx: ' + e.message);
+    const encBytes = await loadModelBytes(SAM2_BASE + '/encoder.onnx',
+      (l, t) => progress(id, 'Downloading SAM2 encoder.onnx', l, t));
+    samEnc = await ort.InferenceSession.create(encBytes, opts);
+  }
+  progress(id, 'Loading SAM2 decoder', 0, 0);
+  const decBytes = await loadModelBytes(SAM2_BASE + '/decoder.onnx');
+  samDec = await ort.InferenceSession.create(decBytes, opts);
+  modelStatus(id, 'sam2', 'ready', '38.9M params, Apache-2.0 · ' + providers()[0]);
+}
+async function samEncode(rgba, srcW, srcH) {
+  const scale = Math.min(SAM_SIZE / srcW, SAM_SIZE / srcH);
+  const w = Math.round(srcW * scale), h = Math.round(srcH * scale);
+  const x = Math.floor((SAM_SIZE - w) / 2), y = Math.floor((SAM_SIZE - h) / 2);
+  const small = resizeRGBA(rgba, srcW, srcH, w, h);
+  const input = new Float32Array(3 * SAM_SIZE * SAM_SIZE);
+  const plane = SAM_SIZE * SAM_SIZE;
+  for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+    const si = (yy * w + xx) * 4, di = (y + yy) * SAM_SIZE + (x + xx);
+    input[di] = (small[si] / 255 - SAM_MEAN[0]) / SAM_STD[0];
+    input[plane + di] = (small[si + 1] / 255 - SAM_MEAN[1]) / SAM_STD[1];
+    input[2 * plane + di] = (small[si + 2] / 255 - SAM_MEAN[2]) / SAM_STD[2];
+  }
+  // Padded area stays 0 in the tensor (canvas fill was black -> (0-MEAN)/STD is
+  // not 0; the original code used a black canvas, so replicate it exactly):
+  for (let p = 0; p < plane; p++) {
+    const px = p % SAM_SIZE, py = Math.floor(p / SAM_SIZE);
+    if (px >= x && px < x + w && py >= y && py < y + h) continue;
+    input[p] = (0 - SAM_MEAN[0]) / SAM_STD[0];
+    input[plane + p] = (0 - SAM_MEAN[1]) / SAM_STD[1];
+    input[2 * plane + p] = (0 - SAM_MEAN[2]) / SAM_STD[2];
+  }
+  const out = await samEnc.run({ image: new ort.Tensor('float32', input, [1, 3, SAM_SIZE, SAM_SIZE]) });
+  samEmbeddings = out;
+  samRect = { x, y, w, h, scale };
+}
+async function samSegmentBox(box, srcW, srcH) {
+  if (!samEmbeddings) throw new Error('SAM2 encoder has not run for this image.');
+  const r = samRect;
+  const cx = r.x + (box.x + box.w / 2) * r.scale;
+  const cy = r.y + (box.y + box.h / 2) * r.scale;
+  const out = await samDec.run({
+    image_embed: samEmbeddings.image_embed,
+    high_res_feats_0: samEmbeddings.high_res_feats_0,
+    high_res_feats_1: samEmbeddings.high_res_feats_1,
+    point_coords: new ort.Tensor('float32', [cx, cy, 0, 0], [1, 2, 2]),
+    point_labels: new ort.Tensor('float32', [1, -1], [1, 2]),
+    mask_input: new ort.Tensor('float32', new Float32Array(SAM_MASK * SAM_MASK), [1, 1, SAM_MASK, SAM_MASK]),
+    has_mask_input: new ort.Tensor('float32', [0], [1]),
+  });
+  const masks = out.masks.data, ious = out.iou_predictions.data;
+  let best = 0;
+  for (let i = 1; i < 3; i++) if (ious[i] > ious[best]) best = i;
+  if (ious[best] < 0.3) return null;
+  const plane = SAM_MASK * SAM_MASK;
+  const bestMask = masks.subarray(best * plane, (best + 1) * plane);
+  const result = new Uint8Array(srcW * srcH);
+  const dil = 4;
+  for (let py = 0; py < srcH; py++) {
+    for (let px = 0; px < srcW; px++) {
+      if (px < box.x - dil || px >= box.x + box.w + dil || py < box.y - dil || py >= box.y + box.h + dil) continue;
+      const mx = Math.min(SAM_MASK - 1, Math.floor(((r.x + px * r.scale) / SAM_SIZE) * SAM_MASK));
+      const my = Math.min(SAM_MASK - 1, Math.floor(((r.y + py * r.scale) / SAM_SIZE) * SAM_MASK));
+      if (bestMask[my * SAM_MASK + mx] > 0) result[py * srcW + px] = 1;
+    }
+    if ((py & 63) === 0) checkCancel();
+  }
+  return maskPixelCount(result) > 20 ? result : null;
+}
+// Text heuristic (NOT OCR): pixels inside a box differing strongly in
+// luminance/saturation from the box's border-ring background.
+function edgeRefineMask(rgba, srcW, srcH, box) {
+  const x0 = Math.max(0, Math.floor(box.x)), y0 = Math.max(0, Math.floor(box.y));
+  const x1 = Math.min(srcW, Math.ceil(box.x + box.w)), y1 = Math.min(srcH, Math.ceil(box.y + box.h));
+  const ring = [];
+  for (let y = y0 - 6; y < y1 + 6; y++) for (let x = x0 - 6; x < x1 + 6; x++) {
+    if (x < 0 || y < 0 || x >= srcW || y >= srcH) continue;
+    if (x >= x0 && x < x1 && y >= y0 && y < y1) continue;
+    const i = (y * srcW + x) * 4;
+    ring.push(0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]);
+  }
+  ring.sort((a, b) => a - b);
+  const bgLum = ring.length ? ring[Math.floor(ring.length / 2)] : 128;
+  const out = new Uint8Array(srcW * srcH);
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const i = (y * srcW + x) * 4, r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    const sat = mx ? (mx - mn) / mx : 0;
+    if (Math.abs(lum - bgLum) > 28 || sat > 0.35) out[y * srcW + x] = 1;
+  }
+  return out;
+}
+async function maskJob(id, p) {
+  const srcW = p.width, srcH = p.height;
+  const rgba = new Uint8ClampedArray(p.image);
+  const mode = p.mode || 'auto';
+  const boxes = (p.boxes || []).filter(b => b.active !== false);
+  const mask = new Uint8Array(srcW * srcH);
+  let samReady = false;
+  if (mode !== 'edge' && boxes.length) {
+    try {
+      await loadSam2(id);
+      progress(id, 'Encoding image with SAM2', 0, 0);
+      await samEncode(rgba, srcW, srcH);
+      samReady = true;
+    } catch (e) {
+      modelStatus(id, 'sam2', 'failed', e.message);
+      log(id, 'SAM2 failed, falling back to edge refinement: ' + e.message);
+    }
+  }
+  for (let bi = 0; bi < boxes.length; bi++) {
+    checkCancel();
+    const box = boxes[bi];
+    progress(id, 'Masking box ' + (bi + 1) + '/' + boxes.length, bi, boxes.length);
+    let m = null;
+    if (samReady) {
+      try { m = await samSegmentBox(box, srcW, srcH); } catch (e) { log(id, 'SAM2 box failed: ' + e.message); }
+      if (m) log(id, 'SAM2 mask for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + maskPixelCount(m) + ' px');
+    }
+    if (!m) {
+      m = edgeRefineMask(rgba, srcW, srcH, box);
+      log(id, 'Edge refinement for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + maskPixelCount(m) + ' px (heuristic, not OCR)');
+    } else if (mode === 'auto') {
+      const e = edgeRefineMask(rgba, srcW, srcH, box);
+      for (let i = 0; i < m.length; i++) if (e[i]) m[i] = 1;
+    }
+    for (let i = 0; i < mask.length; i++) if (m[i]) mask[i] = 1;
+  }
+  progress(id, 'Dilating mask', 0, 0);
+  dilateMask(mask, srcW, srcH, 6);
+  const count = maskPixelCount(mask);
+  log(id, 'Total mask: ' + count + ' px (' + (100 * count / mask.length).toFixed(1) + '% of image)');
+  return { mask: mask.buffer, width: srcW, height: srcH, count };
+}
+
+// ---------- Moebius ----------
+let moeEnc = null, moeDec = null, moeUnet = null;
+async function loadMoebius(id) {
+  if (moeEnc && moeDec && moeUnet) return;
+  ensureOrt();
+  modelStatus(id, 'moebius', 'loading', '');
+  const ep = providers();
+  const opts = { executionProviders: ep, graphOptimizationLevel: 'all' };
+  const get = async (file, label, idx) => {
+    const bytes = await loadModelBytes(MOEBIUS_BASE + '/' + file, (loaded, total, fromCache) =>
+      progress(id, (fromCache ? label + ' (cached, ' + idx + '/3)' : 'Downloading ' + label + ' (' + idx + '/3)'), loaded, total,
+        (fromCache ? label + ' (cached, ' + idx + '/3)' : 'Downloading ' + label + ' (' + idx + '/3)') + ' — ' + (loaded / 1e6).toFixed(1) + '/' + (total / 1e6).toFixed(1) + ' MB'));
+    return bytes;
+  };
+  moeEnc = await ort.InferenceSession.create(await get('vae_encoder.onnx', 'VAE encoder', 1), opts);
+  moeDec = await ort.InferenceSession.create(await get('vae_decoder.onnx', 'VAE decoder', 2), opts);
+  moeUnet = await ort.InferenceSession.create(await get('unet.onnx', 'UNet', 3), opts);
+  modelStatus(id, 'moebius', 'ready', 'WebGPU/' + ep[0] + ', ~1.27 GB cached');
+}
+function rgbaToCHW(rgba512) {
+  const out = new Float32Array(3 * IMG * IMG);
+  const plane = IMG * IMG;
+  for (let p = 0; p < plane; p++) {
+    out[p] = (rgba512[p * 4] / 255) * 2 - 1;
+    out[plane + p] = (rgba512[p * 4 + 1] / 255) * 2 - 1;
+    out[2 * plane + p] = (rgba512[p * 4 + 2] / 255) * 2 - 1;
+  }
+  return out;
+}
+function chwToRGBA(chw) {
+  const plane = IMG * IMG;
+  const out = new Uint8ClampedArray(IMG * IMG * 4);
+  for (let p = 0; p < plane; p++) {
+    for (let c = 0; c < 3; c++) {
+      let v = (chw[c * plane + p] + 1) / 2;
+      v = v < 0 ? 0 : v > 1 ? 1 : v;
+      out[p * 4 + c] = Math.round(v * 255);
+    }
+    out[p * 4 + 3] = 255;
+  }
+  return out;
+}
+async function moeEncode(chw) {
+  const t = new ort.Tensor('float32', chw, [1, 3, IMG, IMG]);
+  const out = await moeEnc.run({ image: t });
+  const m = out.moments.data;
+  const r = new Float32Array(4 * LAT * LAT);
+  for (let i = 0; i < r.length; i++) r[i] = m[i] * SCALING_FACTOR;
+  return r;
+}
+async function moeDecode(latent) {
+  const scaled = new Float32Array(latent.length);
+  for (let i = 0; i < latent.length; i++) scaled[i] = latent[i] / SCALING_FACTOR;
+  const t = new ort.Tensor('float32', scaled, [1, 4, LAT, LAT]);
+  const out = await moeDec.run({ latent: t });
+  return chwToRGBA(out.image.data);
+}
+async function moeUnetCFG(latents, mask64, maskedLat, t, guidance) {
+  const plane = LAT * LAT;
+  const nine = new Float32Array(9 * plane);
+  nine.set(latents.subarray(0, 4 * plane), 0);
+  nine.set(mask64, 4 * plane);
+  nine.set(maskedLat.subarray(0, 4 * plane), 5 * plane);
+  const nine2 = new Float32Array(2 * 9 * plane);
+  nine2.set(nine, 0); nine2.set(nine, 9 * plane);
+  const ids = new BigInt64Array(2 * HALF_IDS);
+  for (let i = 0; i < HALF_IDS; i++) { ids[i] = BigInt(HALF_IDS + i); ids[HALF_IDS + i] = BigInt(i); }
+  const ts = new BigInt64Array([BigInt(t), BigInt(t)]);
+  const out = await moeUnet.run({
+    latent: new ort.Tensor('float32', nine2, [2, 9, LAT, LAT]),
+    timesteps: new ort.Tensor('int64', ts, [2]),
+    input_ids: new ort.Tensor('int64', ids, [2, HALF_IDS]),
+  });
+  const noise = out.noise.data;
+  const n = 4 * plane, cfg = new Float32Array(n);
+  for (let i = 0; i < n; i++) cfg[i] = noise[i] + guidance * (noise[n + i] - noise[i]);
+  return cfg;
+}
+async function moebiusRun(id, rgba512, maskBin, opts) {
+  const steps = opts.steps || 20, guidance = opts.guidance == null ? 2.5 : opts.guidance, seed = opts.seed == null ? 42 : opts.seed;
+  const ddim = makeDDIM(steps);
+  progress(id, 'Encoding image', 0, 0);
+  const imgCHW = rgbaToCHW(rgba512);
+  const maskedCHW = new Float32Array(imgCHW.length);
+  const plane = IMG * IMG;
+  for (let c = 0; c < 3; c++) for (let p = 0; p < plane; p++) maskedCHW[c * plane + p] = imgCHW[c * plane + p] * (1 - maskBin[p]);
+  const mask64 = maskToLatent(maskBin);
+  const maskedLat = await moeEncode(maskedCHW);
+  let latents = randn(4 * plane, seed);
+  const off = randn(4, seed ^ 0x9e3779b9);
+  for (let c = 0; c < 4; c++) for (let p = 0; p < plane; p++) latents[c * plane + p] += NOISE_OFFSET * off[c];
+  const tl = ddim.timesteps;
+  for (let i = 0; i < tl.length; i++) {
+    checkCancel();
+    const t = tl[i], prevT = i + 1 < tl.length ? tl[i + 1] : -1;
+    progress(id, 'Denoising', i + 1, tl.length, 'Denoising step ' + (i + 1) + '/' + tl.length);
+    const eps = await moeUnetCFG(latents, mask64, maskedLat, t, guidance);
+    latents = ddimStep(eps, latents, t, prevT, ddim);
+  }
+  progress(id, 'Decoding', 0, 0);
+  const result = await moeDecode(latents);
+  // Feathered paste-back: result*blur(mask) + (1-blur(mask))*original, blur radius 3.
+  const maskF = new Float32Array(plane);
+  for (let p = 0; p < plane; p++) maskF[p] = maskBin[p];
+  const blurred = blurFloat(maskF, IMG, IMG, 3);
+  const out = new Uint8ClampedArray(plane * 4);
+  for (let p = 0; p < plane; p++) {
+    const m = blurred[p];
+    for (let c = 0; c < 3; c++) out[p * 4 + c] = Math.round(result[p * 4 + c] * m + rgba512[p * 4 + c] * (1 - m));
+    out[p * 4 + 3] = 255;
+  }
+  return out;
+}
+
+// ---------- Big-LaMa ----------
+let lamaSession = null;
+async function loadLama(id) {
+  if (lamaSession) return;
+  ensureOrt();
+  modelStatus(id, 'lama', 'loading', '');
+  const bytes = await loadModelBytes(LAMA_URL, (l, t) =>
+    progress(id, 'Downloading LaMa', l, t, 'Downloading LaMa (' + (l / 1e6).toFixed(1) + '/' + (t / 1e6).toFixed(1) + ' MB)'));
+  lamaSession = await ort.InferenceSession.create(bytes, {
+    executionProviders: providers(),
+    extra: { session: { disable_quant_qdq: '1' } },
+  });
+  modelStatus(id, 'lama', 'ready', '37 MB quantized, Apache-2.0 · ' + providers()[0]);
+}
+async function lamaRun(rgba512, maskBin) {
+  const plane = IMG * IMG;
+  const img = new Float32Array(3 * plane);
+  for (let p = 0; p < plane; p++) {
+    img[p] = rgba512[p * 4] / 255; img[plane + p] = rgba512[p * 4 + 1] / 255; img[2 * plane + p] = rgba512[p * 4 + 2] / 255;
+  }
+  const mask = new Float32Array(plane);
+  for (let p = 0; p < plane; p++) mask[p] = maskBin[p];
+  const out = await lamaSession.run({
+    image: new ort.Tensor('float32', img, [1, 3, IMG, IMG]),
+    mask: new ort.Tensor('float32', mask, [1, 1, IMG, IMG]),
+  });
+  const key = Object.keys(out)[0];
+  const res = out[key].data;
+  const result = new Uint8ClampedArray(plane * 4);
+  for (let p = 0; p < plane; p++) {
+    for (let c = 0; c < 3; c++) result[p * 4 + c] = mask[p] ? Math.max(0, Math.min(255, Math.round(res[c * plane + p]))) : rgba512[p * 4 + c];
+    result[p * 4 + 3] = 255;
+  }
+  return result;
+}
+
+// ---------- Remove (crop 512 -> inpaint -> paste back, all in worker) ----------
+async function removeJob(id, p) {
+  const srcW = p.width, srcH = p.height;
+  const rgba = new Uint8ClampedArray(p.image);
+  const mask = new Uint8Array(p.mask);
+  const engine = p.engine || 'moebius';
+  const bbox = maskBBox(mask, srcW, srcH);
+  if (!bbox) throw new Error('Mask is empty — run Auto-detect or brush a mask first.');
+  const pad = Math.max(32, Math.round(0.25 * Math.max(bbox.w, bbox.h)));
+  let cx = Math.max(0, bbox.x - pad), cy = Math.max(0, bbox.y - pad);
+  let cw = Math.min(srcW - cx, bbox.w + 2 * pad), ch = Math.min(srcH - cy, bbox.h + 2 * pad);
+  const side = Math.max(cw, ch);
+  if (cx + side > srcW) cx = Math.max(0, srcW - side);
+  if (cy + side > srcH) cy = Math.max(0, srcH - side);
+  cw = ch = Math.min(side, Math.min(srcW, srcH));
+  const square = { x: cx, y: cy, w: cw, h: ch };
+  log(id, 'Inpainting crop ' + square.w + '×' + square.h + ' at (' + square.x + ',' + square.y + '), engine=' + engine);
+  // Crop image -> 512 (bilinear), mask -> 512 (nearest).
+  const cropRGBA = new Uint8ClampedArray(cw * ch * 4);
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+    const si = ((cy + y) * srcW + (cx + x)) * 4, di = (y * cw + x) * 4;
+    cropRGBA[di] = rgba[si]; cropRGBA[di + 1] = rgba[si + 1]; cropRGBA[di + 2] = rgba[si + 2]; cropRGBA[di + 3] = 255;
+  }
+  const img512 = resizeRGBA(cropRGBA, cw, ch, IMG, IMG);
+  const cropMask = new Uint8Array(cw * ch);
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) cropMask[y * cw + x] = mask[(cy + y) * srcW + (cx + x)];
+  const mask512 = resizeMaskNearest(cropMask, cw, ch, IMG, IMG);
+  const maskBin = new Float32Array(IMG * IMG);
+  for (let p = 0; p < maskBin.length; p++) maskBin[p] = mask512[p];
+  let tile512;
+  if (engine === 'moebius') {
+    await loadMoebius(id);
+    tile512 = await moebiusRun(id, img512, maskBin, { steps: p.steps, guidance: p.guidance, seed: p.seed });
+  } else {
+    await loadLama(id);
+    progress(id, 'LaMa inpainting', 0, 0);
+    tile512 = await lamaRun(img512, maskBin);
+  }
+  checkCancel();
+  // Tile back to crop size, feathered mask at crop resolution, blend only masked pixels.
+  const tileCrop = resizeRGBA(tile512, IMG, IMG, cw, ch);
+  const maskF = new Float32Array(cw * ch);
+  for (let p = 0; p < maskF.length; p++) maskF[p] = cropMask[p];
+  const blurred = blurFloat(maskF, cw, ch, 3);
+  const out = new Uint8ClampedArray(rgba);
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+    const m = blurred[y * cw + x];
+    if (!m) continue;
+    const si = (y * cw + x) * 4, di = ((cy + y) * srcW + (cx + x)) * 4;
+    for (let c = 0; c < 3; c++) out[di + c] = Math.round(tileCrop[si + c] * m + out[di + c] * (1 - m));
+    out[di + 3] = 255;
+  }
+  return { image: out.buffer, width: srcW, height: srcH, engine };
+}
+
+// ---------- dispatcher ----------
+self.onmessage = async (e) => {
+  const msg = e.data || {};
+  const id = msg.id;
+  const type = msg.type;
+  if (type === 'cancel') { cancelled = true; return; }
+  if (type === 'ping') {
+    try {
+      ensureOrt();
+      post({ id, type: 'result', webgpu: webgpuAvailable, isolated: false, backend: providers()[0] });
+    } catch (err) {
+      post({ id, type: 'error', message: err.message });
+    }
+    return;
+  }
+  cancelled = false;
+  currentJobId = id;
+  try {
+    let result, transfer = [];
+    if (type === 'detect') {
+      result = await detectJob(id, msg.payload);
+    } else if (type === 'mask') {
+      result = await maskJob(id, msg.payload);
+      transfer = [result.mask];
+    } else if (type === 'remove') {
+      result = await removeJob(id, msg.payload);
+      transfer = [result.image];
+    } else if (type === 'dilate') {
+      const m = new Uint8Array(msg.payload.mask);
+      dilateMask(m, msg.payload.width, msg.payload.height, msg.payload.radius || 2);
+      result = { mask: m.buffer, width: msg.payload.width, height: msg.payload.height, count: maskPixelCount(m) };
+      transfer = [result.mask];
+    } else {
+      throw new Error('Unknown worker message type: ' + type);
+    }
+    post(Object.assign({ id, type: 'result' }, result), transfer);
+  } catch (err) {
+    const isCancel = err && err.message === '__cancelled__';
+    post({ id, type: 'error', message: isCancel ? 'Cancelled.' : (err && err.message ? err.message : String(err)), cancelled: isCancel });
+  } finally {
+    currentJobId = null;
+  }
+};

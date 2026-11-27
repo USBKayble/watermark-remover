@@ -16,42 +16,76 @@ python3 -m http.server 8000
 # open http://localhost:8000/ in a recent Chrome / Edge / Safari
 ```
 
-A plain `file://` open will not work reliably (ES modules + Cache Storage
+Live: https://usbkayble.github.io/watermark-remover/
+
+A plain `file://` open will not work reliably (Web Worker + Cache Storage
 need an http origin). No build step, no `npm install`. A WebGPU-capable
 browser is strongly recommended — without WebGPU everything falls back to
-WASM/CPU and will be much slower.
+single-threaded WASM/CPU and will be much slower.
 
 ## How to use
 
 1. **Upload** — drag-drop, paste (Ctrl/⌘+V), or choose a file. PNG / JPG / WebP.
+   A locally generated sample image is available from the Upload card if you
+   just want to try the flow.
 2. **Auto-detect** — YOLO26 finds watermark boxes (threshold slider, default 0.50).
-   Dismiss wrong boxes with one click.
-3. **Review mask** — red overlay. SAM2 finds the solid body *inside* each box
+   Dismiss wrong boxes from the list (the mask is rebuilt in the worker).
+3. **Refine mask** — red overlay. SAM2 finds the solid body *inside* each box
    (graphics/logos); text also gets an edge/alpha refinement inside the box.
    Brush add/erase is the manual fallback. Masks are dilated 6 px and
    feathered at paste-back.
-4. **Remove** — Moebius (primary) or Big-LaMa (fallback). Work is done on a
-   crop around the mask, at 512×512, and only masked pixels are pasted back.
-   "Run a second pass" repeats with the same mask.
-5. **Download** — PNG at the original resolution. Drag the slider to compare
-   before / after.
+4. **Remove & download** — Moebius (primary) or Big-LaMa (fallback). Work is
+   done on a crop around the mask, at 512×512, and only masked pixels are
+   pasted back. "Second pass" repeats with the same mask on the current result.
+   Download is a PNG at the original resolution. Drag the divider to compare
+   before / after; zoom Fit / 100% / + / −.
 
-## Architecture
+Esc cancels a running job. The page stays responsive while a job runs — see
+"Architecture" below.
+
+## Architecture — Web Worker (since 2026-11-27)
+
+The first version ran everything on the main thread, and the page froze
+while processing. All model work now runs in a dedicated **classic Web
+Worker** (`worker.js`); the main thread (`app.js`) only does upload, canvas
+display, brush painting, the before/after slider and download.
 
 ```
-image ──► YOLO26 (box, 640px) ──► SAM2 Tiny (solid body in box, point prompt
-              │                    + box intersection)
-              │                  ──► edge/alpha refinement (text / faint marks)
-              └─► manual brush ──► union mask ──► dilate 6px
-                                              │
-                                   crop around mask (+padding, square, 512)
-                                              │
-                                   Moebius (primary)  OR  Big-LaMa (fallback)
-                                              │
-                                   paste back ONLY masked pixels, feathered 3px
-                                              ▼
-                                   result canvas (original resolution)
+main thread (app.js)                  worker.js (classic worker)
+  upload / paste / drop                 importScripts(onnxruntime-web 1.20.1)
+  canvases: base / result /             YOLO26 (box, 640px)
+    mask overlay / boxes                SAM2 Tiny encode + segment
+  brush (small strokes only)            edge/alpha refinement (text)
+  before/after divider + zoom           dilate, crop 512, paste-back feather
+  download PNG                          Moebius DDIM + VAE  OR  Big-LaMa
+       │  {id, type, payload}  ────────▶  (typed messages, transferables)
+       ◀── {id, type: 'progress' | 'log' | 'model-status' | 'result' | 'error'}
 ```
+
+- **Classic worker, not a module worker.** GitHub Pages sends no COOP/COEP,
+  so `self.crossOriginIsolated` is false and SharedArrayBuffer is
+  unavailable. The worker does **not** use SAB, does **not** need
+  cross-origin isolation, and there is **no coi-serviceworker**. WASM runs
+  single-threaded (`ort.env.wasm.numThreads = 1`); WebGPU is the fast path
+  and needs no SAB. If WebGPU is unavailable inside the worker, the runtime
+  falls back to WASM and the UI badge says so — it does not crash.
+- **onnxruntime-web loads inside the worker only**, via
+  `importScripts('https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.js')`.
+  The main thread loads no ort script and holds no `ort` global.
+- **Protocol:** typed messages `{id, type, payload}` with progress events
+  `{type:'progress', stage, done, total, message}`, log events, per-model
+  status events, result events (big buffers sent back with transfer lists,
+  not copied), and error events. Cancel is cooperative: the main thread
+  sends `{type:'cancel'}`, the worker aborts at the next checkpoint
+  (between DDIM steps / boxes / loop chunks); a job stuck inside a single
+  `session.run()` finishes that call first, then aborts. Cancelling does
+  **not** terminate the worker, so already-downloaded models stay loaded.
+- **No DOM in the worker.** All image work is on typed arrays
+  (bilinear resize, nearest mask resize, separable box blur for feathering).
+  The worker never touches `document` or a canvas.
+- **Model loading stays lazy + cached** (Cache Storage is accessible in
+  workers; same `loadModelBytes` helper, now in the worker). Models load
+  only when first needed for a job.
 
 ### 1. Auto-detection — YOLO26
 
@@ -64,14 +98,17 @@ image ──► YOLO26 (box, 640px) ──► SAM2 Tiny (solid body in box, poin
   - **Licence: AGPL-3.0** (Ultralytics YOLO26 base). That is the most
     restrictive licence in this stack — see "Licences" below.
 - Preprocessor (verified from `preprocessor_config.json`): resize longest
-  edge to 640, pad to 640, rescale 1/255, no normalisation. `yolo.js` does
+  edge to 640, pad to 640, rescale 1/255, no normalisation. The worker does
   this letterboxing itself (grey 114 padding, Ultralytics convention) so
   the box mapping back to the original image is exact.
-- Output (per the model card example): rows
-  `[xCenter, yCenter, width, height, watermarkProbability]`, threshold 0.5.
-  YOLO26 is NMS-free / end-to-end, up to 300 rows. `yolo.js` handles both
-  `[1,N,5]` and `[1,5,N]` layouts and applies a sigmoid only if scores do
-  not already look like probabilities.
+- **LIVE FIX 2026-11-27:** the ONNX model actually returns `[1,300,6]`,
+  not the card's `[1,300,5]`. The 6th column is the class id. The worker
+  accepts 5- or 6-column rows in `[1,N,C]`, `[1,C,N]` or `[N,C]` layout,
+  and detects whether the first four numbers are centre/size
+  `[cx,cy,w,h]` or corners `[x1,y1,x2,y2]` by scoring which interpretation
+  gives sane boxes on the top rows, logging the raw rows and the chosen
+  format. YOLO26 is NMS-free / end-to-end, up to 300 rows; near-duplicate
+  boxes are deduplicated (IoU > 0.5, keep highest score).
 
 ### 2. Masking — SAM2 Tiny for graphics, edge refinement for text
 
@@ -85,18 +122,18 @@ image ──► YOLO26 (box, 640px) ──► SAM2 Tiny (solid body in box, poin
     Typical encoder 2–3 s on WebGPU.
   - Decoder: `masks` `[1,3,256,256]`, `iou_predictions` `[1,3]`.
     Typical decoder 0.1–0.5 s per prompt.
-- **Important limitation, found while building:** the SharpAI ONNX export
-  documents **point prompts only** (`point_coords` / `point_labels`) — no
-  `box_coords` input is listed in its README. So `sam2.js` does *not*
-  pretend to send a native box prompt. It prompts with the box **centre**
-  as a positive point (exactly as the model card example does), picks the
-  candidate mask with the highest IoU, and then **intersects that mask
-  with the dilated YOLO box**. That intersection is the "solid body within
-  the box" step: SAM finds the shape, the box bounds where it may apply.
-  If SAM returns no confident mask (best IoU < 0.3) or fails to load, the
-  box falls back to the edge/alpha refinement below.
+- **Important limitation:** the SharpAI ONNX export documents **point
+  prompts only** (`point_coords` / `point_labels`) — no `box_coords` input
+  is listed in its README. So the worker does *not* pretend to send a
+  native box prompt. It prompts with the box **centre** as a positive point
+  (exactly as the model card example does), picks the candidate mask with
+  the highest IoU, and then **intersects that mask with the dilated YOLO
+  box**. That intersection is the "solid body within the box" step: SAM
+  finds the shape, the box bounds where it may apply. If SAM returns no
+  confident mask (best IoU < 0.3) or fails to load, the box falls back to
+  the edge/alpha refinement below.
 - Text / faint marks: there is **no PP-OCR model bundled** in v1 — an OCR
-  ONNX build was judged too heavy to add untested. Instead, `app.js`
+  ONNX build was judged too heavy to add untested. Instead, the worker
   refines inside the box by marking pixels that differ strongly in
   luminance/saturation from the box's border-ring background. This is a
   **heuristic, not OCR**, and the UI says so. It catches thin strokes
@@ -121,10 +158,10 @@ image ──► YOLO26 (box, 640px) ──► SAM2 Tiny (solid body in box, poin
   - https://huggingface.co/simonw/Moebius-ONNX
   - Live demo: https://simonw.github.io/moebius-web/
   - Source: https://github.com/simonw/moebius-web
-  - The pipeline in `moebius.js` is an original implementation following
+  - The pipeline in `worker.js` is an original implementation following
     that repo's documented pipeline (`web/src/pipeline.ts`, `ddim.ts`,
-    `imaging.ts`, `modelcache.ts` — read, not copied, per the build notes).
-    The constants below must match exactly:
+    `imaging.ts`, `modelcache.ts` — read, not copied). The constants below
+    must match exactly:
     - VAE `scaling_factor = 0.13025` (NOT the usual SD 0.18215).
       Encode: `latent = mean(moments[:, :4]) * 0.13025`.
       Decode: feed `latent / 0.13025`.
@@ -169,18 +206,17 @@ image ──► YOLO26 (box, 640px) ──► SAM2 Tiny (solid body in box, poin
 
 | File | What |
 | --- | --- |
-| `index.html` | UI: steps 1–5, status panel, before/after slider, download |
-| `styles.css` | Dark, plain styling |
-| `app.js` | UI logic, YOLO/SAM orchestration, mask brush, crop + paste-back |
-| `moebius.js` | Moebius DDIM pipeline, VAE, Cache Storage model loader |
-| `yolo.js` | YOLO26 detection via onnxruntime-web (direct, no Transformers.js) |
-| `sam2.js` | SAM2 Tiny encoder/decoder, box-centre prompt + box intersection |
-| `lama.js` | Big-LaMa quantized fallback inpainting |
+| `index.html` | UI: stepper, viewer, control cards, status chips, log |
+| `styles.css` | Dark, responsive styling |
+| `app.js` | Main thread only: upload, display, brush, slider, download, worker client |
+| `worker.js` | Classic Web Worker: all model work + heavy mask math, no DOM |
 | `README.md` | This file |
 
 No build step, no backend, no `node_modules`. The only external code is
-`onnxruntime-web@1.20.1` from jsDelivr (global `ort`, same version as
-simonw/moebius-web's `package.json`).
+`onnxruntime-web@1.20.1` from jsDelivr, loaded inside the worker via
+`importScripts`. The old main-thread model modules (`moebius.js`,
+`yolo.js`, `sam2.js`, `lama.js`) were removed in the worker refactor —
+their logic now lives in `worker.js`.
 
 ## Licences
 
@@ -192,24 +228,31 @@ simonw/moebius-web's `package.json`).
 | Big-LaMa (quantized) | Apache 2.0 | othytenk/lama-int4-int8 |
 | YOLO26 watermark detector | **AGPL-3.0** | ayan4m1/Watermark-Detection-YOLO26-ONNX (Ultralytics base). AGPL applies to that model; if this tool were ever distributed commercially, the YOLO component would need replacing (e.g. Grounding DINO + SAM2, both Apache-2.0) or the AGPL terms complied with. For personal use by Kaleb's friend this is fine. |
 | onnxruntime-web | MIT | Microsoft |
-| This project's own code (`index.html`, `app.js`, etc.) | — | Written for this project; Moebius pipeline constants follow simonw/moebius-web's documented pipeline (read, not copied — see build notes in the delivery report). |
+| This project's own code (`index.html`, `app.js`, `worker.js`, etc.) | — | Written for this project; Moebius pipeline constants follow simonw/moebius-web's documented pipeline (read, not copied). |
 
 ## Known limits / not yet verified
 
-- **No live end-to-end test has been run.** No test image with a real
-  watermark was available, and the full 1.27 GB Moebius set was *not*
-  downloaded on the build VM. What was verified: all model URLs resolve
-  (HF API listings, file names, sizes — see below), the simonw pipeline
-  constants were read from the repo, and the site loads/serves locally
-  without JS errors (see "Verification" in the delivery report).
-- **YOLO output layout / coordinate scale is not yet verified live.**
-  The model card example shows rows
-  `[xCenter, yCenter, width, height, watermarkProbability]` and a 0.5
-  threshold. `yolo.js` handles both `[1,N,5]` and `[1,5,N]` and both
-  normalised and pixel coordinates, logs the actual output shape to the
-  on-page log, and applies a sigmoid only if scores are outside [0,1].
-  The first real test image will confirm which layout it actually is —
-  if boxes land in the wrong place, that is the first thing to fix.
+- **No live end-to-end test has been run in a real browser.** No test
+  image with a real watermark was available, the full 1.27 GB Moebius set
+  was *not* downloaded on the build VM, and **no headless browser
+  (Chromium / Firefox / Playwright / Puppeteer) exists on this VM**, so
+  the page has not been loaded in a browser at all. What was verified:
+  `node --check` on `app.js` and `worker.js`; all files serve HTTP 200
+  locally; the worker dispatcher + dilate logic smoke-tested in Node with
+  stubbed worker globals (dilate 5×5 centre pixel, radius 1 → 9 px, as
+  expected; unknown message type → error, no crash). The worker refactor
+  **must** be tested in a real WebGPU browser before it is trusted:
+  upload → detect → mask → remove, plus Cancel mid-run, plus the
+  WASM-only fallback path.
+- **WebGPU inside a worker** is supported in Chrome/Edge; if a browser
+  does not expose `navigator.gpu` in a worker, the code falls back to
+  WASM — that fallback path is also untested live.
+- **YOLO output layout / coordinate scale:** verified live once
+  (2026-11-27, `[1,300,6]`, centre format) before the refactor; the
+  same parsing code was ported verbatim into the worker, but the ported
+  version has not been run live yet. The worker logs the raw top rows
+  and the chosen format to the on-page log, so a wrong format is
+  diagnosable from the log.
 - **SAM2 box prompt:** the SharpAI export documents point prompts only.
   This build uses centre-point + box intersection (see above). A native
   box prompt, or a SAM3 text prompt (`"watermark logo"`), would be a
@@ -227,7 +270,8 @@ simonw/moebius-web's `package.json`).
 - **SAM2 struggles on very faint semi-transparent logos** (no solid
   edge). Dilate + union with edge refinement mitigates, does not solve.
 - **WebGPU required for usable speed.** WASM fallback works but Moebius
-  19 DDIM steps on CPU will be very slow.
+  19 DDIM steps on CPU will be very slow — and on GitHub Pages it is
+  single-threaded (no COOP/COEP, no SharedArrayBuffer).
 - **No video.** Images only (PNG/JPG/WebP).
 
 ## Verification performed (2026-11-27)
@@ -243,12 +287,18 @@ simonw/moebius-web's `package.json`).
   rescale 1/255, no normalise. `config.json` (SAM2): image 1024, mask 256.
 - simonw/moebius-web repo read (pipeline, DDIM, imaging, modelcache,
   main, package.json, README): constants above match the task spec.
-- Local static server + headless load check: see delivery report.
+- Worker refactor (2026-11-27): `node --check` passes for `app.js` and
+  `worker.js`; local static server serves all 5 files HTTP 200;
+  `index.html` loads no ort script; `app.js` holds no `ort` global and
+  only creates `new Worker('worker.js')`; worker dispatcher + dilate
+  smoke-tested in Node (see above). **No browser test was possible on
+  this VM — no headless browser is installed.**
 
 ## Next steps (not done — fine-tuning is explicitly out of scope for v1)
 
 1. Test on a real watermarked image (own / licensed) in a WebGPU
-   browser; confirm YOLO box placement, SAM mask quality, Moebius fill.
+   browser; confirm YOLO box placement, SAM mask quality, Moebius fill,
+   Cancel mid-run, and the WASM fallback.
 2. Add PP-OCR / glyph masking for text, replacing the edge heuristic.
 3. Fine-tune YOLO26-seg (direct mask, no SAM) or the SegFormer
    `watermark-segmentation` model on synthetic watermark pairs once the

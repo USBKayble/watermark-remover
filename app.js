@@ -1,392 +1,559 @@
-// Watermark Remover — v1 framework, browser-only, no server upload.
-// UI + detection + masking + crop/paste-back. Inpainting lives in moebius.js / lama.js.
-// Pipeline: upload -> YOLO26 box -> SAM2 solid-body mask (graphics) /
-// SAM2 + edge-alpha refinement (text) -> dilate + feather -> crop to 512 ->
-// Moebius (or LaMa fallback) -> paste back ONLY masked pixels -> download PNG.
+// Watermark Remover — main thread only.
+// No model code, no onnxruntime-web here: all detection / masking /
+// inpainting runs in worker.js (a classic Web Worker). The main thread keeps
+// file upload, canvas display, brush painting, the before/after slider and
+// download, so the page stays responsive while a job runs. If the worker
+// fails to start (e.g. file://), the UI says so instead of freezing.
 //
-// Honest limits (see README): YOLO box coordinates / output layout are taken from
-// the model card example and are NOT yet verified against a live run; SAM2's
-// SharpAI ONNX export documents point prompts only, so the box is used as a
-// centre-point prompt + a box intersection, not a native box prompt; there is
-// no PP-OCR model bundled, so text refinement is a local edge/alpha heuristic.
+// Pipeline: upload -> worker 'detect' (YOLO26) -> worker 'mask' (SAM2 +
+// edge refinement, dilate) -> worker 'remove' (Moebius / LaMa on a 512 crop,
+// paste back only masked pixels) -> download PNG at original resolution.
 
-import { MoebiusPipeline, MOEBIUS_BASE, IMG } from './moebius.js';
-import { YoloWatermarkDetector } from './yolo.js';
-import { Sam2Segmenter } from './sam2.js';
-import { LamaInpainter } from './lama.js';
-
+'use strict';
 const $ = (id) => document.getElementById(id);
 const logEl = $('log'), statusEl = $('status'), timingEl = $('timing');
-const origCanvas = $('orig-canvas'), resultCanvas = $('result-canvas'), maskCanvas = $('mask-canvas');
+const baseCanvas = $('base-canvas'), resultCanvas = $('result-canvas');
+const maskCanvas = $('mask-canvas'), boxCanvas = $('box-canvas');
+const stage = $('stage'), viewer = $('viewer'), divider = $('divider');
+const brushCursor = $('brush-cursor');
 
 function log(msg) {
   const t = new Date().toLocaleTimeString();
-  logEl.textContent += `[${t}] ${msg}\n`;
+  logEl.textContent += '[' + t + '] ' + msg + '\n';
+  const lines = logEl.textContent.split('\n');
+  if (lines.length > 400) logEl.textContent = lines.slice(-400).join('\n');
   logEl.scrollTop = logEl.scrollHeight;
   console.log('[wm]', msg);
 }
 function setStatus(msg) { statusEl.textContent = msg; log(msg); }
-function setModel(name, state, detail = '') {
-  const li = document.querySelector(`#model-status li[data-model="${name}"]`);
+function toast(msg, kind, retryFn) {
+  const region = $('toast-region');
+  const el = document.createElement('div');
+  el.className = 'toast' + (kind ? ' toast-' + kind : '');
+  const span = document.createElement('span');
+  span.textContent = msg;
+  el.appendChild(span);
+  if (retryFn) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = 'Retry';
+    b.onclick = () => { el.remove(); retryFn(); };
+    el.appendChild(b);
+  }
+  const x = document.createElement('button');
+  x.type = 'button'; x.textContent = '✕'; x.setAttribute('aria-label', 'Dismiss');
+  x.onclick = () => el.remove();
+  el.appendChild(x);
+  region.appendChild(el);
+  setTimeout(() => { if (el.isConnected) el.remove(); }, 12000);
+}
+function setModel(name, state, detail) {
+  const li = document.querySelector('#model-status li[data-model="' + name + '"]');
   if (!li) return;
-  li.querySelector('.state').dataset.state = state;
-  li.querySelector('.state').textContent = state;
-  li.querySelector('.detail').textContent = detail;
+  const s = li.querySelector('.chip-state');
+  s.dataset.state = state;
+  s.textContent = state === 'ready' ? 'Ready' : state === 'loading' ? 'Loading…' : state === 'failed' ? 'Failed' : 'Not loaded';
+  li.querySelector('.chip-detail').textContent = detail || '';
 }
-function showProgress(label, cur, total) {
-  const wrap = $('progress-wrap');
-  if (!total) { wrap.hidden = true; return; }
-  wrap.hidden = false;
-  $('progress-bar').style.width = `${(cur / total) * 100}%`;
-  $('progress-label').textContent = total > 100000
-    ? `${label} — ${(cur / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(0)} MB`
-    : `${label} — ${cur} / ${total}`;
-  setStatus(label);
+function setStep(n) {
+  document.querySelectorAll('#stepper li').forEach((li) => {
+    const s = +li.dataset.step;
+    li.classList.toggle('done', s < n);
+    li.classList.toggle('active', s === n);
+  });
 }
-function hideProgress() { $('progress-wrap').hidden = true; }
+
+// ---------- Worker client ----------
+let worker = null, nextId = 1;
+const pending = new Map();
+let jobRunning = false, jobStart = 0, elapsedTimer = null;
+let cancelRequested = false;
+
+function ensureWorker() {
+  if (worker) return worker;
+  try {
+    worker = new Worker('worker.js');
+  } catch (e) {
+    throw new Error('Web Worker could not start (' + e.message + '). Serve the site over http(s) — file:// will not work.');
+  }
+  worker.onmessage = (e) => {
+    const msg = e.data || {};
+    const entry = pending.get(msg.id);
+    if (msg.type === 'progress' && entry) { entry.onProgress && entry.onProgress(msg); return; }
+    if (msg.type === 'log') { log(msg.message); return; }
+    if (msg.type === 'model-status') { setModel(msg.model, msg.state, msg.detail); return; }
+    if (!entry) return;
+    pending.delete(msg.id);
+    if (msg.type === 'result') entry.resolve(msg);
+    else if (msg.type === 'error') entry.reject(Object.assign(new Error(msg.message || 'Worker error'), { cancelled: !!msg.cancelled }));
+  };
+  worker.onerror = (e) => {
+    const err = new Error('Worker error: ' + (e.message || 'unknown'));
+    pending.forEach((entry) => entry.reject(err));
+    pending.clear();
+    toast('The background worker failed. Reload the page and try again.', 'error');
+    log('Worker error: ' + (e.message || e));
+  };
+  return worker;
+}
+function workerCall(type, payload, transfer, onProgress) {
+  const w = ensureWorker();
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject, onProgress });
+    w.postMessage({ id, type, payload }, transfer || []);
+  });
+}
+async function runJob(type, payload, transfer, opts) {
+  opts = opts || {};
+  jobRunning = true; cancelRequested = false; jobStart = performance.now();
+  const overlay = $('progress-overlay');
+  overlay.hidden = false;
+  $('progress-stage').textContent = opts.stage || 'Working…';
+  $('progress-label').textContent = 'Starting…';
+  $('progress-fill').style.width = '0%';
+  $('progress-fill').classList.add('indeterminate');
+  const cancelBtn = $('cancel-btn');
+  cancelBtn.disabled = false; cancelBtn.textContent = 'Cancel';
+  clearInterval(elapsedTimer);
+  elapsedTimer = setInterval(() => {
+    $('progress-elapsed').textContent = ((performance.now() - jobStart) / 1000).toFixed(0) + 's';
+  }, 250);
+  // One job at a time: the worker is single-threaded and its model sessions
+  // must not run two jobs interleaved. Cancel stays available.
+  const jobButtons = ['detect', 'remove', 'remove-again', 'dilate'].map((id) => $(id));
+  const wasDisabled = jobButtons.map((b) => b.disabled);
+  jobButtons.forEach((b) => { b.disabled = true; });
+  try {
+    const res = await workerCall(type, payload, transfer, (msg) => {
+      $('progress-stage').textContent = msg.stage || opts.stage || 'Working…';
+      $('progress-label').textContent = msg.message || msg.stage || '';
+      const fill = $('progress-fill');
+      if (msg.total > 0) {
+        fill.classList.remove('indeterminate');
+        fill.style.width = Math.min(100, (msg.done / msg.total) * 100) + '%';
+      } else {
+        fill.classList.add('indeterminate');
+      }
+    });
+    return res;
+  } finally {
+    clearInterval(elapsedTimer);
+    overlay.hidden = true;
+    jobRunning = false;
+    jobButtons.forEach((b, i) => { b.disabled = wasDisabled[i]; });
+  }
+}
+function cancelJob() {
+  if (!jobRunning || cancelRequested) return;
+  cancelRequested = true;
+  $('cancel-btn').disabled = true;
+  $('cancel-btn').textContent = 'Cancelling…';
+  try { worker && worker.postMessage({ type: 'cancel' }); } catch (e) { /* ignore */ }
+  setStatus('Cancelling — the current step finishes first, then the job stops.');
+}
+$('cancel-btn').addEventListener('click', cancelJob);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && jobRunning) cancelJob(); });
+
+// Ping the worker on load so the WebGPU badge is honest before any job.
+(async () => {
+  try {
+    const res = await workerCall('ping', {});
+    const badge = $('webgpu-badge');
+    if (res.webgpu) { badge.textContent = 'WebGPU ready'; badge.classList.add('badge-webgpu'); }
+    else { badge.textContent = 'WebGPU unavailable — WASM (slower)'; badge.classList.add('badge-wasm'); }
+    log('Worker ready. WebGPU: ' + res.webgpu + ', backend: ' + res.backend);
+  } catch (e) {
+    $('webgpu-badge').textContent = 'Worker unavailable';
+    $('webgpu-badge').classList.add('badge-wasm');
+    setStatus('Background worker failed to start: ' + e.message + ' Serve over http(s) and reload.');
+    log('Worker ping failed: ' + (e.stack || e));
+  }
+})();
 
 // ---------- state ----------
-let srcImage = null; // HTMLImageElement
-let srcW = 0, srcH = 0;
+let srcData = null, srcW = 0, srcH = 0, srcName = '';
+let resultData = null;
 let mask = null; // Uint8Array, 1 = remove, original resolution
-let boxes = []; // [{x,y,w,h,score,active}]
-let resultImage = null; // canvas at original resolution, or null
-let yolo = null, sam2 = null, moebius = null, lama = null;
+let boxes = []; // {x,y,w,h,score,active}
+let zoom = 1, zoomMode = 'fit';
+let sliderPos = 50;
 
-if (typeof ort === 'undefined') {
-  setStatus('ERROR: onnxruntime-web failed to load from the CDN. Check network / CDN access and reload.');
-  log('ort global is undefined — CDN script did not load.');
-} else {
-  ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
-  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(navigator.hardwareConcurrency || 4, 8) : 1;
-  $('webgpu-note').textContent = ('gpu' in navigator)
-    ? 'WebGPU is available in this browser — models will try WebGPU first, then WASM.'
-    : 'WebGPU was NOT detected — models will run on WASM (CPU), which is much slower. Use a recent Chrome/Edge/Safari for WebGPU.';
-  log('onnxruntime-web loaded. WebGPU: ' + ('gpu' in navigator));
+function imagePayload(data) {
+  const copy = new Uint8ClampedArray(data);
+  return { buffer: copy.buffer, width: srcW, height: srcH };
 }
 
-// ---------- mask rendering ----------
-function renderMask() {
-  if (!mask) return;
+// ---------- viewer ----------
+function fitZoom() {
+  if (!srcW) return 1;
+  const pad = 24;
+  return Math.min(1, (viewer.clientWidth - pad) / srcW, (viewer.clientHeight - pad) / srcH);
+}
+function applyZoom() {
+  if (!srcW) return;
+  if (zoomMode === 'fit') zoom = fitZoom();
+  stage.style.width = Math.round(srcW * zoom) + 'px';
+  stage.style.height = Math.round(srcH * zoom) + 'px';
+  $('zoom-label').textContent = zoomMode === 'fit' ? 'Fit' : Math.round(zoom * 100) + '%';
+  renderBoxesOverlay();
+}
+function setZoom(mode, value) {
+  zoomMode = mode;
+  if (value) zoom = value;
+  applyZoom();
+}
+$('zoom-in').addEventListener('click', () => setZoom('manual', Math.min(4, zoom * 1.25)));
+$('zoom-out').addEventListener('click', () => setZoom('manual', Math.max(0.1, zoom / 1.25)));
+$('zoom-fit').addEventListener('click', () => setZoom('fit'));
+$('zoom-100').addEventListener('click', () => setZoom('manual', 1));
+window.addEventListener('resize', () => { if (zoomMode === 'fit') applyZoom(); });
+
+function drawImageData(canvas, data, w, h) {
+  canvas.width = w; canvas.height = h;
+  canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data), w, h), 0, 0);
+}
+function renderMaskOverlay() {
+  if (!mask || !srcW) return;
   maskCanvas.width = srcW; maskCanvas.height = srcH;
   const ctx = maskCanvas.getContext('2d');
   const img = ctx.createImageData(srcW, srcH);
   for (let i = 0; i < mask.length; i++) {
-    if (mask[i]) { img.data[i*4] = 255; img.data[i*4+1] = 0; img.data[i*4+2] = 0; img.data[i*4+3] = 110; }
+    if (mask[i]) { img.data[i * 4] = 255; img.data[i * 4 + 1] = 0; img.data[i * 4 + 2] = 0; img.data[i * 4 + 3] = 110; }
   }
   ctx.putImageData(img, 0, 0);
   maskCanvas.style.display = $('show-mask').checked ? 'block' : 'none';
 }
-function renderBoxes() {
-  const ul = $('boxes'); ul.innerHTML = '';
+function renderBoxesOverlay() {
+  if (!srcW) return;
+  boxCanvas.width = srcW; boxCanvas.height = srcH;
+  const ctx = boxCanvas.getContext('2d');
+  ctx.clearRect(0, 0, srcW, srcH);
+  if (!$('show-boxes').checked) { boxCanvas.style.display = 'none'; return; }
+  boxCanvas.style.display = 'block';
+  ctx.lineWidth = Math.max(2, 2 / zoom);
+  ctx.font = 'bold ' + Math.max(12, 14 / zoom) + 'px system-ui, sans-serif';
   boxes.forEach((b, i) => {
-    const li = document.createElement('li');
-    li.innerHTML = `<span>Box ${i+1}: x=${Math.round(b.x)} y=${Math.round(b.y)} w=${Math.round(b.w)} h=${Math.round(b.h)} — score ${b.score.toFixed(2)}</span>`;
-    const btn = document.createElement('button');
-    btn.textContent = b.active ? 'Dismiss (wrong box)' : 'Restore';
-    btn.onclick = () => { b.active = !b.active; rebuildMaskFromBoxes(); renderBoxes(); };
-    li.appendChild(btn);
-    ul.appendChild(li);
+    ctx.strokeStyle = b.active ? '#ff5a5a' : '#888';
+    ctx.setLineDash(b.active ? [] : [6, 4]);
+    ctx.strokeRect(b.x, b.y, b.w, b.h);
+    ctx.setLineDash([]);
+    const label = 'Box ' + (i + 1) + ' · ' + b.score.toFixed(2) + (b.active ? '' : ' · dismissed');
+    const tw = ctx.measureText(label).width + 12;
+    ctx.fillStyle = b.active ? 'rgba(255,90,90,0.9)' : 'rgba(120,120,120,0.9)';
+    ctx.fillRect(b.x, Math.max(0, b.y - 20 / zoom), tw, 20 / zoom);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(label, b.x + 6, Math.max(14 / zoom, b.y - 5 / zoom));
   });
-  if (!boxes.length) ul.innerHTML = '<li>No boxes yet — run Auto-detect, or brush a mask by hand.</li>';
 }
+function updateDivider() {
+  divider.style.left = sliderPos + '%';
+  resultCanvas.style.clipPath = 'inset(0 0 0 ' + sliderPos + '%)';
+  divider.hidden = !resultData;
+  $('compare-bar').hidden = !resultData;
+}
+$('slider').addEventListener('input', (e) => { sliderPos = +e.target.value; updateDivider(); });
+let dividerDrag = false;
+divider.addEventListener('pointerdown', (e) => { dividerDrag = true; divider.setPointerCapture(e.pointerId); e.preventDefault(); });
+divider.addEventListener('pointermove', (e) => {
+  if (!dividerDrag) return;
+  const r = stage.getBoundingClientRect();
+  sliderPos = Math.max(0, Math.min(100, (e.clientX - r.left) / r.width * 100));
+  $('slider').value = sliderPos;
+  updateDivider();
+});
+divider.addEventListener('pointerup', () => { dividerDrag = false; });
+$('show-mask').addEventListener('change', renderMaskOverlay);
+$('show-boxes').addEventListener('change', renderBoxesOverlay);
 
 // ---------- image loading ----------
-function setImage(img) {
-  srcImage = img; srcW = img.naturalWidth; srcH = img.naturalHeight;
-  origCanvas.width = resultCanvas.width = srcW;
-  origCanvas.height = resultCanvas.height = srcH;
-  origCanvas.getContext('2d').drawImage(img, 0, 0);
-  resultCanvas.getContext('2d').drawImage(img, 0, 0);
-  mask = new Uint8Array(srcW * srcH);
-  boxes = []; resultImage = null;
-  renderMask(); renderBoxes();
-  $('image-info').textContent = `${srcW}×${srcH} px — ${img.src.startsWith('blob:') ? 'local file' : 'pasted image'}`;
+function setImage(data, w, h, name, info) {
+  srcData = data; srcW = w; srcH = h; srcName = name;
+  resultData = null; mask = new Uint8Array(w * h); boxes = [];
+  drawImageData(baseCanvas, srcData, w, h);
+  drawImageData(resultCanvas, srcData, w, h);
+  renderMaskOverlay(); renderBoxesOverlay();
+  $('viewer-empty').style.display = 'none';
+  $('image-info').textContent = info;
   $('detect').disabled = false; $('remove').disabled = false;
-  setStatus(`Image loaded: ${srcW}×${srcH}. Run Auto-detect, or brush a mask.`);
+  $('download').disabled = true; $('remove-again').disabled = true;
+  sliderPos = 50; $('slider').value = 50; updateDivider();
+  setZoom('fit');
+  setStep(2);
+  setStatus('Image loaded: ' + w + '×' + h + '. Run Auto-detect, or brush a mask.');
 }
 function loadFile(file) {
-  if (!file || !file.type.startsWith('image/')) { setStatus('That is not an image file.'); return; }
+  if (!file || !file.type.startsWith('image/')) { toast('That is not an image file.', 'error'); return; }
   const img = new Image();
-  img.onload = () => setImage(img);
-  img.onerror = () => setStatus('Could not read that image file.');
+  img.onload = () => {
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth; c.height = img.naturalHeight;
+    c.getContext('2d').drawImage(img, 0, 0);
+    const data = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    setImage(new Uint8ClampedArray(data), c.width, c.height, file.name,
+      file.name + ' · ' + c.width + '×' + c.height + ' px · ' + (file.size / 1024).toFixed(0) + ' KB');
+    URL.revokeObjectURL(img.src);
+  };
+  img.onerror = () => { toast('Could not read that image file.', 'error'); setStatus('Could not read that image file.'); };
   img.src = URL.createObjectURL(file);
 }
+function loadSample() {
+  // Generated locally — no download, no hotlink.
+  const w = 1024, h = 768;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, w, h);
+  g.addColorStop(0, '#7db8e8'); g.addColorStop(0.6, '#e8d27d'); g.addColorStop(1, '#7de8a8');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#2b4a6b'; ctx.beginPath(); ctx.arc(220, 560, 150, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#6b2b4a'; ctx.fillRect(520, 380, 320, 260);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 64px system-ui, sans-serif'; ctx.fillText('Sample', 90, 180);
+  ctx.font = '28px system-ui, sans-serif'; ctx.fillText('A locally generated test image.', 90, 230);
+  ctx.save();
+  ctx.translate(w / 2, h / 2); ctx.rotate(-0.5);
+  ctx.globalAlpha = 0.45; ctx.fillStyle = '#fff';
+  ctx.font = 'bold 72px system-ui, sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('SAMPLE WATERMARK', 0, 0);
+  ctx.font = 'bold 40px system-ui, sans-serif';
+  ctx.fillText('© sample — not a real photo', 0, 70);
+  ctx.restore();
+  const data = ctx.getImageData(0, 0, w, h).data;
+  setImage(new Uint8ClampedArray(data), w, h, 'sample.png', 'Sample image (generated locally) · ' + w + '×' + h + ' px');
+  toast('Sample loaded — it has a fake diagonal watermark to test on.', 'success');
+}
 $('file').addEventListener('change', (e) => loadFile(e.target.files[0]));
+$('sample-btn').addEventListener('click', loadSample);
+$('empty-sample').addEventListener('click', loadSample);
 const drop = $('drop');
 drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
 drop.addEventListener('dragleave', () => drop.classList.remove('over'));
 drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); loadFile(e.dataTransfer.files[0]); });
+drop.addEventListener('click', (e) => { if (e.target === drop) $('file').click(); });
+drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } });
 document.addEventListener('paste', (e) => {
-  const item = [...(e.clipboardData?.items || [])].find(i => i.type.startsWith('image/'));
+  const item = Array.from(e.clipboardData?.items || []).find(i => i.type.startsWith('image/'));
   if (item) loadFile(item.getAsFile());
 });
+
+// ---------- segmented controls ----------
+function bindSegmented(id, onChange) {
+  const el = $(id);
+  el.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    el.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+    onChange(btn.dataset.value);
+  });
+  return () => el.querySelector('button[aria-pressed="true"]').dataset.value;
+}
+const getMaskMode = bindSegmented('mask-mode', () => {});
+const getBrushMode = bindSegmented('brush-mode', () => {});
+const getEngine = bindSegmented('engine', () => {});
 $('threshold').addEventListener('input', (e) => { $('threshold-v').textContent = (+e.target.value).toFixed(2); });
 $('brush-size').addEventListener('input', (e) => { $('brush-size-v').textContent = e.target.value + ' px'; });
-$('show-mask').addEventListener('change', renderMask);
-$('slider').addEventListener('input', (e) => {
-  resultCanvas.style.clipPath = `inset(0 0 0 ${e.target.value}%)`;
-});
+$('steps').addEventListener('input', (e) => { $('steps-v').textContent = e.target.value; });
+$('cfg').addEventListener('input', (e) => { $('cfg-v').textContent = (+e.target.value).toFixed(1); });
 
-// ---------- manual brush ----------
-let painting = false;
-function brushPos(e) {
-  const r = maskCanvas.getBoundingClientRect();
+// ---------- boxes list ----------
+function renderBoxes() {
+  const ul = $('boxes'); ul.innerHTML = '';
+  boxes.forEach((b, i) => {
+    const li = document.createElement('li');
+    if (!b.active) li.classList.add('dismissed');
+    const span = document.createElement('span');
+    span.textContent = 'Box ' + (i + 1) + ': ' + Math.round(b.x) + ',' + Math.round(b.y) + ' · ' + Math.round(b.w) + '×' + Math.round(b.h) + ' · ' + b.score.toFixed(2);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = b.active ? 'Dismiss' : 'Restore';
+    btn.title = b.active ? 'Dismiss this box (wrong detection) and rebuild the mask' : 'Restore this box';
+    btn.onclick = async () => {
+      b.active = !b.active;
+      renderBoxes(); renderBoxesOverlay();
+      await rebuildMask();
+    };
+    li.appendChild(span); li.appendChild(btn); ul.appendChild(li);
+  });
+  if (!boxes.length) ul.innerHTML = '<li>No boxes yet — run Auto-detect, or brush a mask by hand.</li>';
+}
+
+// ---------- manual brush (main thread, small strokes only) ----------
+let painting = false, lastPt = null;
+function brushPoint(e) {
+  const r = stage.getBoundingClientRect();
   return [Math.floor((e.clientX - r.left) / r.width * srcW), Math.floor((e.clientY - r.top) / r.height * srcH)];
 }
 function paintAt(x, y) {
   if (!mask) return;
-  const size = +$('brush-size').value, add = $('brush-mode').value === 'add';
+  const size = +$('brush-size').value, add = getBrushMode() === 'add';
   const rad = size / 2;
   for (let dy = -rad; dy <= rad; dy++) for (let dx = -rad; dx <= rad; dx++) {
-    if (dx*dx + dy*dy > rad*rad) continue;
+    if (dx * dx + dy * dy > rad * rad) continue;
     const px = x + dx, py = y + dy;
     if (px < 0 || py < 0 || px >= srcW || py >= srcH) continue;
     mask[py * srcW + px] = add ? 1 : 0;
   }
-  renderMask();
+  // Draw the stroke directly on the overlay canvas — no full re-render.
+  const ctx = maskCanvas.getContext('2d');
+  ctx.save();
+  if (add) { ctx.fillStyle = 'rgba(255,0,0,0.43)'; ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.fill(); }
+  else { ctx.globalCompositeOperation = 'destination-out'; ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.fill(); }
+  ctx.restore();
+  setStep(3);
 }
-maskCanvas.addEventListener('pointerdown', (e) => { if (!mask) return; painting = true; maskCanvas.setPointerCapture(e.pointerId); const [x, y] = brushPos(e); paintAt(x, y); });
-maskCanvas.addEventListener('pointermove', (e) => { if (!painting) return; const [x, y] = brushPos(e); paintAt(x, y); });
-maskCanvas.addEventListener('pointerup', () => { painting = false; });
-$('clear-mask').addEventListener('click', () => { if (mask) { mask.fill(0); renderMask(); setStatus('Mask cleared.'); } });
-$('dilate').addEventListener('click', () => { if (mask) { dilateMask(mask, srcW, srcH, 2); renderMask(); setStatus('Mask dilated +2 px.'); } });
-
-// ---------- mask helpers ----------
-function dilateMask(m, w, h, r) {
-  const src = m.slice();
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    if (src[y*w+x]) continue;
-    let hit = false;
-    for (let dy = -r; dy <= r && !hit; dy++) for (let dx = -r; dx <= r; dx++) {
-      const px = x+dx, py = y+dy;
-      if (px < 0 || py < 0 || px >= w || py >= h) continue;
-      if (src[py*w+px]) { hit = true; break; }
-    }
-    if (hit) m[y*w+x] = 1;
-  }
+function updateBrushCursor(e) {
+  const size = +$('brush-size').value * zoom;
+  brushCursor.style.width = size + 'px';
+  brushCursor.style.height = size + 'px';
+  const r = stage.getBoundingClientRect();
+  brushCursor.style.left = (e.clientX - r.left) + 'px';
+  brushCursor.style.top = (e.clientY - r.top) + 'px';
+  brushCursor.hidden = false;
 }
-// Text heuristic (NOT OCR): inside a box, mark pixels that differ strongly in
-// luminance/saturation from the box's border-ring background. Thin strokes only.
-function edgeRefineMask(box) {
-  const ctx = origCanvas.getContext('2d');
-  const data = ctx.getImageData(0, 0, srcW, srcH).data;
-  const x0 = Math.max(0, Math.floor(box.x)), y0 = Math.max(0, Math.floor(box.y));
-  const x1 = Math.min(srcW, Math.ceil(box.x + box.w)), y1 = Math.min(srcH, Math.ceil(box.y + box.h));
-  // Background = median luminance of a 6px ring just outside the box.
-  const ring = [];
-  for (let y = y0 - 6; y < y1 + 6; y++) for (let x = x0 - 6; x < x1 + 6; x++) {
-    if (x < 0 || y < 0 || x >= srcW || y >= srcH) continue;
-    if (x >= x0 && x < x1 && y >= y0 && y < y1) continue;
-    const i = (y*srcW+x)*4;
-    ring.push(0.299*data[i] + 0.587*data[i+1] + 0.114*data[i+2]);
-  }
-  ring.sort((a,b)=>a-b);
-  const bgLum = ring.length ? ring[Math.floor(ring.length/2)] : 128;
-  const out = new Uint8Array(srcW * srcH);
-  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
-    const i = (y*srcW+x)*4, r = data[i], g = data[i+1], b = data[i+2];
-    const lum = 0.299*r + 0.587*g + 0.114*b;
-    const mx = Math.max(r,g,b), mn = Math.min(r,g,b);
-    const sat = mx ? (mx-mn)/mx : 0;
-    if (Math.abs(lum - bgLum) > 28 || sat > 0.35) out[y*srcW+x] = 1;
-  }
-  return out;
-}
-function unionMask(a, b) { const out = new Uint8Array(a.length); for (let i = 0; i < a.length; i++) out[i] = (a[i] || b[i]) ? 1 : 0; return out; }
-function maskPixelCount(m) { let n = 0; for (const v of m) n += v; return n; }
-
-// ---------- auto-detect ----------
-$('detect').addEventListener('click', async () => {
-  if (!srcImage) return;
-  const t0 = performance.now();
-  const threshold = +$('threshold').value;
+stage.addEventListener('pointerdown', (e) => {
+  if (!mask || e.target === divider || divider.contains(e.target)) return;
+  painting = true; lastPt = brushPoint(e);
+  stage.setPointerCapture(e.pointerId);
+  paintAt(lastPt[0], lastPt[1]);
+  e.preventDefault();
+});
+stage.addEventListener('pointermove', (e) => {
+  if (!srcW) return;
+  updateBrushCursor(e);
+  if (!painting) return;
+  const [x, y] = brushPoint(e);
+  // Interpolate between points so fast strokes don't leave gaps.
+  if (lastPt) {
+    const dx = x - lastPt[0], dy = y - lastPt[1];
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 4));
+    for (let i = 1; i <= steps; i++) paintAt(Math.round(lastPt[0] + dx * i / steps), Math.round(lastPt[1] + dy * i / steps));
+  } else paintAt(x, y);
+  lastPt = [x, y];
+});
+stage.addEventListener('pointerup', () => { painting = false; lastPt = null; });
+stage.addEventListener('pointerleave', () => { brushCursor.hidden = true; });
+$('clear-mask').addEventListener('click', () => {
+  if (!mask) return;
+  mask.fill(0);
+  renderMaskOverlay();
+  setStatus('Mask cleared.');
+});
+$('dilate').addEventListener('click', async () => {
+  if (!mask) return;
   try {
-    if (!yolo) {
-      setModel('yolo', 'loading'); yolo = new YoloWatermarkDetector();
-      await yolo.load((msg) => setStatus(msg));
-      setModel('yolo', 'ready', '15 MB, AGPL-3.0');
-    }
-    setStatus('Running YOLO26 detection…');
-    boxes = (await yolo.detect(srcImage, srcW, srcH, threshold, log)).map(b => ({ ...b, active: true }));
-    log(`YOLO found ${boxes.length} box(es) above ${threshold} in ${((performance.now()-t0)/1000).toFixed(1)}s`);
-    if (!boxes.length) { setStatus('No watermark detected above threshold. Lower the threshold, or brush a mask by hand.'); renderBoxes(); return; }
-    renderBoxes();
-    await rebuildMaskFromBoxes();
-    setStatus(`Detected ${boxes.length} box(es). Review the red mask, dismiss wrong boxes, brush to fix, then Remove.`);
+    const copy = new Uint8Array(mask);
+    const res = await runJob('dilate', { mask: copy.buffer, width: srcW, height: srcH, radius: 2 }, [copy.buffer], { stage: 'Dilating mask' });
+    mask = new Uint8Array(res.mask);
+    renderMaskOverlay();
+    setStatus('Mask dilated +2 px (' + res.count + ' px).');
   } catch (e) {
-    setModel('yolo', 'failed', e.message);
-    setStatus('YOLO detection failed: ' + e.message + ' — you can still brush a mask by hand.');
-    log('YOLO error: ' + (e.stack || e));
-  } finally { hideProgress(); }
+    if (e.cancelled) { setStatus('Dilate cancelled.'); return; }
+    toast('Dilate failed: ' + e.message, 'error');
+  }
 });
 
-async function rebuildMaskFromBoxes() {
-  const mode = $('mask-mode').value;
-  mask.fill(0);
+// ---------- auto-detect + mask (worker) ----------
+async function rebuildMask() {
   const active = boxes.filter(b => b.active);
-  if (!active.length) { renderMask(); return; }
-  // SAM2 encoder once per image (lazy).
-  let samReady = false;
-  if (mode !== 'edge') {
-    try {
-      if (!sam2) {
-        setModel('sam2', 'loading'); sam2 = new Sam2Segmenter();
-        await sam2.load((msg) => setStatus(msg));
-        setModel('sam2', 'ready', '38.9M params, Apache-2.0');
-      }
-      await sam2.encode(srcImage, srcW, srcH);
-      samReady = true;
-    } catch (e) {
-      setModel('sam2', 'failed', e.message);
-      log('SAM2 failed, falling back to edge refinement: ' + e.message);
-    }
+  if (!active.length) {
+    mask = new Uint8Array(srcW * srcH);
+    renderMaskOverlay();
+    setStatus('No active boxes — mask is empty. Brush a mask by hand, or restore a box.');
+    return;
   }
-  for (const box of active) {
-    let m = null;
-    if (samReady) {
-      try { m = await sam2.segmentBox(box, srcW, srcH); } catch (e) { log('SAM2 box failed: ' + e.message); }
-      if (m) log(`SAM2 mask for box (${Math.round(box.x)},${Math.round(box.y)}): ${maskPixelCount(m)} px`);
-    }
-    if (!m) {
-      // Text / faint-mark fallback: edge/alpha refinement inside the box.
-      // This is a heuristic, NOT OCR, and it is labelled as such in the UI.
-      m = edgeRefineMask(box);
-      log(`Edge refinement for box (${Math.round(box.x)},${Math.round(box.y)}): ${maskPixelCount(m)} px (heuristic, not OCR)`);
-      if (samReady) {
-        // Union SAM (if it returned a tiny/empty mask it was null, so this is the only mask)
-      }
-    } else if (mode === 'auto') {
-      // Auto mode: union SAM solid-body mask with edge refinement — catches
-      // thin text strokes SAM may miss inside a graphic box, and vice versa.
-      m = unionMask(m, edgeRefineMask(box));
-    }
-    for (let i = 0; i < mask.length; i++) if (m[i]) mask[i] = 1;
-  }
-  // Dilate 4-8 px (use 6) so no watermark edge survives, then render.
-  // Feathering (2-3 px) happens at paste-back time, not in this binary mask.
-  dilateMask(mask, srcW, srcH, 6);
-  renderMask();
-  log(`Total mask: ${maskPixelCount(mask)} px (${(100*maskPixelCount(mask)/mask.length).toFixed(1)}% of image)`);
-}
-
-// ---------- inpainting on a crop ----------
-function maskBBox(m) {
-  let x0 = srcW, y0 = srcH, x1 = -1, y1 = -1;
-  for (let y = 0; y < srcH; y++) for (let x = 0; x < srcW; x++) {
-    if (!m[y*srcW+x]) continue;
-    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
-  }
-  return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
-}
-function makeTileCanvases(crop) {
-  // Square crop around the mask, resized to 512. Returns {img512, mask512, crop}.
-  const pad = Math.max(32, Math.round(0.25 * Math.max(crop.w, crop.h)));
-  let cx = Math.max(0, crop.x - pad), cy = Math.max(0, crop.y - pad);
-  let cw = Math.min(srcW - cx, crop.w + 2*pad), ch = Math.min(srcH - cy, crop.h + 2*pad);
-  const side = Math.max(cw, ch);
-  if (cx + side > srcW) cx = Math.max(0, srcW - side);
-  if (cy + side > srcH) cy = Math.max(0, srcH - side);
-  cw = ch = Math.min(side, Math.min(srcW, srcH));
-  const square = { x: cx, y: cy, w: cw, h: ch };
-  const img512 = document.createElement('canvas'); img512.width = img512.height = IMG;
-  img512.getContext('2d').drawImage(resultImage || origCanvas, cx, cy, cw, ch, 0, 0, IMG, IMG);
-  const mask512 = document.createElement('canvas'); mask512.width = mask512.height = IMG;
-  const mctx = mask512.getContext('2d');
-  const tmp = document.createElement('canvas'); tmp.width = srcW; tmp.height = srcH;
-  const tctx = tmp.getContext('2d');
-  const imgData = tctx.createImageData(srcW, srcH);
-  for (let i = 0; i < mask.length; i++) imgData.data[i*4+3] = mask[i] ? 255 : 0;
-  tctx.putImageData(imgData, 0, 0);
-  mctx.drawImage(tmp, cx, cy, cw, ch, 0, 0, IMG, IMG);
-  return { img512, mask512, square };
-}
-function pasteTileBack(tile512, square) {
-  // Resize tile back to crop size, paste ONLY masked pixels, feathered 2-3px via blur.
-  const tile = document.createElement('canvas'); tile.width = square.w; tile.height = square.h;
-  tile.getContext('2d').drawImage(tile512, 0, 0, square.w, square.h);
-  // Feathered mask at crop resolution.
-  const mCanvas = document.createElement('canvas'); mCanvas.width = square.w; mCanvas.height = square.h;
-  const mctx = mCanvas.getContext('2d');
-  const tmp = document.createElement('canvas'); tmp.width = srcW; tmp.height = srcH;
-  const tctx = tmp.getContext('2d');
-  const imgData = tctx.createImageData(srcW, srcH);
-  for (let i = 0; i < mask.length; i++) { const v = mask[i]*255; imgData.data[i*4]=imgData.data[i*4+1]=imgData.data[i*4+2]=v; imgData.data[i*4+3]=255; }
-  tctx.putImageData(imgData, 0, 0);
-  mctx.drawImage(tmp, square.x, square.y, square.w, square.h, 0, 0, square.w, square.h);
-  const blur = document.createElement('canvas'); blur.width = square.w; blur.height = square.h;
-  const bctx = blur.getContext('2d'); bctx.filter = 'blur(3px)'; bctx.drawImage(mCanvas, 0, 0);
-  const blurData = bctx.getImageData(0, 0, square.w, square.h).data;
-  const tileData = tile.getContext('2d').getImageData(0, 0, square.w, square.h).data;
-  const base = resultImage || origCanvas;
-  const out = document.createElement('canvas'); out.width = srcW; out.height = srcH;
-  const octx = out.getContext('2d'); octx.drawImage(base, 0, 0);
-  const odata = octx.getImageData(0, 0, srcW, srcH);
-  for (let y = 0; y < square.h; y++) for (let x = 0; x < square.w; x++) {
-    const m = blurData[(y*square.w+x)*4] / 255;
-    if (!m) continue;
-    const si = (y*square.w+x)*4, di = ((square.y+y)*srcW + (square.x+x))*4;
-    for (let c = 0; c < 3; c++) odata.data[di+c] = Math.round(tileData[si+c]*m + odata.data[di+c]*(1-m));
-  }
-  octx.putImageData(odata, 0, 0);
-  return out;
-}
-
-async function runRemove() {
-  if (!mask || maskPixelCount(mask) === 0) { setStatus('Mask is empty — run Auto-detect or brush a mask first.'); return; }
-  const engine = $('engine').value;
-  const t0 = performance.now();
   try {
-    const bbox = maskBBox(mask);
-    if (!bbox) { setStatus('Mask is empty.'); return; }
-    const { img512, mask512, square } = makeTileCanvases(bbox);
-    log(`Inpainting crop ${square.w}×${square.h} at (${square.x},${square.y}), engine=${engine}`);
-    let tile;
-    if (engine === 'moebius') {
-      if (!moebius) {
-        setModel('moebius', 'loading');
-        MoebiusPipeline.configureRuntime('https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/');
-        moebius = new MoebiusPipeline();
-        await moebius.load(MOEBIUS_BASE, (stage, cur, total) => showProgress(stage, cur, total));
-        setModel('moebius', 'ready', `WebGPU/${moebius.backend}, ~1.27 GB cached`);
-      }
-      tile = await moebius.run(img512, mask512, {
-        steps: +$('steps').value, guidance: +$('cfg').value, seed: +$('seed').value,
-        onProgress: (stage, cur, total) => { if (total) showProgress(stage, cur, total); else setStatus(stage); },
-      });
-    } else {
-      if (!lama) {
-        setModel('lama', 'loading'); lama = new LamaInpainter();
-        await lama.load((msg) => setStatus(msg));
-        setModel('lama', 'ready', '37 MB quantized, Apache-2.0');
-      }
-      tile = await lama.run(img512, mask512, (msg) => setStatus(msg));
-    }
-    hideProgress();
-    resultImage = pasteTileBack(tile, square);
-    resultCanvas.getContext('2d').drawImage(resultImage, 0, 0);
-    $('slider').value = 50; resultCanvas.style.clipPath = 'inset(0 0 0 50%)';
-    $('download').disabled = false; $('remove-again').disabled = false;
-    const secs = ((performance.now() - t0) / 1000).toFixed(1);
-    timingEl.textContent = `Last remove: ${secs}s (${engine})`;
-    setStatus(`Done in ${secs}s with ${engine}. Drag the slider to compare. Download is at original resolution.`);
+    const payload = imagePayload(srcData);
+    const res = await runJob('mask',
+      { image: payload.buffer, width: srcW, height: srcH, boxes: active, mode: getMaskMode() },
+      [payload.buffer], { stage: 'Building mask' });
+    mask = new Uint8Array(res.mask);
+    renderMaskOverlay();
+    setStep(3);
+    setStatus('Mask ready: ' + res.count + ' px. Review the red overlay, brush to fix, then Remove.');
   } catch (e) {
-    hideProgress();
-    if (engine === 'moebius') setModel('moebius', 'failed', e.message);
-    else setModel('lama', 'failed', e.message);
-    setStatus(`Inpainting failed (${engine}): ${e.message}. Try the other engine, or check the log.`);
-    log('Inpaint error: ' + (e.stack || e));
+    if (e.cancelled) { setStatus('Masking cancelled.'); return; }
+    toast('Masking failed: ' + e.message, 'error');
+    setStatus('Masking failed: ' + e.message + ' — you can still brush a mask by hand.');
   }
+}
+$('detect').addEventListener('click', async () => {
+  if (!srcData) return;
+  const threshold = +$('threshold').value;
+  const doDetect = async () => {
+    try {
+      const payload = imagePayload(srcData);
+      const res = await runJob('detect',
+        { image: payload.buffer, width: srcW, height: srcH, threshold },
+        [payload.buffer], { stage: 'Detecting watermarks' });
+      boxes = res.boxes.map(b => Object.assign({}, b, { active: true }));
+      renderBoxes(); renderBoxesOverlay();
+      if (!boxes.length) {
+        setStatus('No watermark detected above ' + threshold + '. Lower the threshold, or brush a mask by hand.');
+        toast('No watermark detected above ' + threshold + '.', 'error');
+        return;
+      }
+      setStatus('Detected ' + boxes.length + ' box(es). Building the mask…');
+      await rebuildMask();
+    } catch (e) {
+      if (e.cancelled) { setStatus('Detection cancelled.'); return; }
+      setModel('yolo', 'failed', e.message);
+      setStatus('YOLO detection failed: ' + e.message + ' — you can still brush a mask by hand.');
+      toast('Detection failed: ' + e.message, 'error', doDetect);
+    }
+  };
+  await doDetect();
+});
+
+// ---------- remove (worker) ----------
+async function runRemove() {
+  if (!mask) { toast('Load an image first.', 'error'); return; }
+  let count = 0;
+  for (let i = 0; i < mask.length; i++) count += mask[i];
+  if (!count) { toast('Mask is empty — run Auto-detect or brush a mask first.', 'error'); setStatus('Mask is empty — run Auto-detect or brush a mask first.'); return; }
+  const engine = getEngine();
+  const base = resultData || srcData;
+  const t0 = performance.now();
+  const doRemove = async () => {
+    try {
+      const payload = imagePayload(base);
+      const maskCopy = new Uint8Array(mask);
+      const res = await runJob('remove',
+        {
+          image: payload.buffer, width: srcW, height: srcH,
+          mask: maskCopy.buffer, engine,
+          steps: +$('steps').value, guidance: +$('cfg').value, seed: +$('seed').value,
+        },
+        [payload.buffer, maskCopy.buffer], { stage: 'Removing watermark' });
+      resultData = new Uint8ClampedArray(res.image);
+      drawImageData(resultCanvas, resultData, srcW, srcH);
+      sliderPos = 50; $('slider').value = 50; updateDivider();
+      $('download').disabled = false; $('remove-again').disabled = false;
+      const secs = ((performance.now() - t0) / 1000).toFixed(1);
+      timingEl.textContent = 'Last remove: ' + secs + 's (' + engine + ')';
+      setStep(4);
+      setStatus('Done in ' + secs + 's with ' + engine + '. Drag the divider to compare. Download is at original resolution.');
+      toast('Watermark removed in ' + secs + 's.', 'success');
+    } catch (e) {
+      if (e.cancelled) { setStatus('Remove cancelled.'); return; }
+      setModel(engine, 'failed', e.message);
+      setStatus('Inpainting failed (' + engine + '): ' + e.message + '. Try the other engine, or check the log.');
+      toast('Inpainting failed: ' + e.message, 'error', doRemove);
+    }
+  };
+  await doRemove();
 }
 $('remove').addEventListener('click', runRemove);
 $('remove-again').addEventListener('click', runRemove);
 $('download').addEventListener('click', () => {
-  if (!resultImage) return;
-  resultImage.toBlob((blob) => {
+  if (!resultData) return;
+  resultCanvas.toBlob((blob) => {
+    if (!blob) { toast('Download failed — no result to save.', 'error'); return; }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'watermark-removed.png';
+    a.download = (srcName ? srcName.replace(/\.[^.]+$/, '') : 'image') + '-watermark-removed.png';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    setStatus('Downloaded result PNG at original resolution.');
   }, 'image/png');
 });
+
+renderBoxes();
+setStep(1);
