@@ -49,7 +49,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-27e';
+const WORKER_VERSION = '2026-11-27f';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -667,9 +667,18 @@ async function moebiusRun(id, rgba512, maskBin, opts) {
   for (let c = 0; c < 3; c++) for (let p = 0; p < plane; p++) maskedCHW[c * plane + p] = imgCHW[c * plane + p] * (1 - maskBin[p]);
   const mask64 = maskToLatent(maskBin);
   const maskedLat = await moeEncode(maskedCHW);
-  let latents = randn(4 * plane, seed);
+  // BUG FIX 2026-11-27: `plane` here is IMG*IMG (262144, the image plane),
+  // NOT the latent plane. The old code did randn(4 * plane) = 1,048,576
+  // latents instead of 4*64*64 = 16,384. The UNet only ever read the first
+  // 16,384, so denoising *looked* fine for 13 steps, then moeDecode built
+  // a [1,4,64,64] tensor (size 16384) from the 1,048,576-long array and
+  // ORT threw exactly "Tensor's size(16384) does not match data
+  // length(1048576)." — the live failure in test 4. Simon's run() uses
+  // plane = LAT*LAT here; use the latent plane explicitly.
+  const latPlane = LAT * LAT;
+  let latents = randn(4 * latPlane, seed);
   const off = randn(4, seed ^ 0x9e3779b9);
-  for (let c = 0; c < 4; c++) for (let p = 0; p < plane; p++) latents[c * plane + p] += NOISE_OFFSET * off[c];
+  for (let c = 0; c < 4; c++) for (let p = 0; p < latPlane; p++) latents[c * latPlane + p] += NOISE_OFFSET * off[c];
   const tl = ddim.timesteps;
   for (let i = 0; i < tl.length; i++) {
     checkCancel();
