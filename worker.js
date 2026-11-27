@@ -34,7 +34,11 @@
 /* global importScripts, ort */
 'use strict';
 
-const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+// ORT 1.27.0 (was 1.20.1): Simon Willison's moebius-web Phase 3 notes say
+// his demo was built/tested on 1.27.0, and 1.20.1 fails Moebius UNet session
+// creation on this machine (live, 2026-11-27). WebGPU backend changed a lot
+// between 1.20 and 1.27; pin to the version the reference demo uses.
+const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.27.0/dist/';
 const ORT_SCRIPT = ORT_CDN + 'ort.webgpu.min.js';
 const MOEBIUS_BASE = 'https://huggingface.co/simonw/Moebius-ONNX/resolve/main';
 const YOLO_URL = 'https://huggingface.co/ayan4m1/Watermark-Detection-YOLO26-ONNX/resolve/main/onnx/model.onnx';
@@ -45,7 +49,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-27d';
+const WORKER_VERSION = '2026-11-27e';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -568,6 +572,17 @@ async function maskJob(id, p) {
 let moeEnc = null, moeDec = null, moeUnet = null;
 async function loadMoebius(id) {
   if (moeEnc && moeDec && moeUnet) return;
+  // Free GPU memory first: YOLO26 + SAM2 sessions stay resident otherwise,
+  // and the 907 MB Moebius UNet then has to share the WebGPU device with
+  // ~300 MB of detection models plus their tensors. Simon's demo loads
+  // ONLY Moebius. Release the detection sessions (their work is done — the
+  // mask is already built) before creating the Moebius sessions.
+  try { if (yoloSession && yoloSession.release) yoloSession.release(); } catch (e) { /* ignore */ }
+  yoloSession = null;
+  try { if (samEnc && samEnc.release) samEnc.release(); } catch (e) { /* ignore */ }
+  try { if (samDec && samDec.release) samDec.release(); } catch (e) { /* ignore */ }
+  samEnc = samDec = null; samEmbeddings = null;
+  log(id, 'Released YOLO26/SAM2 sessions to free the GPU for Moebius.');
   ensureOrt();
   modelStatus(id, 'moebius', 'loading', '');
   const ep = providers();
