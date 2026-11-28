@@ -51,7 +51,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-28e';
+const WORKER_VERSION = '2026-11-28f';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -654,7 +654,7 @@ function fastSamMaskForBox(fs, box, srcW, srcH, lumBlur) {
           const cy = Math.min(srcH - 1, Math.floor((my + 0.5) * block));
           const i = cy * srcW + cx;
           const d = lumBlur.lum[i] - lumBlur.blur[i];
-          if (Math.abs(d) >= 15) {
+          if (Math.abs(d) >= 25) {
             const denom = d > 0 ? (255 - lumBlur.blur[i]) : lumBlur.blur[i];
             if (denom >= 30) alphas.push(Math.abs(d) / denom);
           }
@@ -663,16 +663,24 @@ function fastSamMaskForBox(fs, box, srcW, srcH, lumBlur) {
       checkCancel();
     }
     if (!cells.length) continue;
-    if (!bigMatch && alphas.length >= 8) {
+    if (!bigMatch && alphas.length >= 5) {
       // Opacity test (measured 2026-11-28 on the exact sample image,
       // radius-25 blur, near-white interiors): diagonal watermark
       // (drawn at alpha 0.45) median 0.38, p90 0.62; opaque title and
-      // caption median 1.00. Threshold 0.75 on the median. A solid logo
-      // is exempt (bigMatch) — logos are often opaque, and SAM2 is the
+      // caption median 1.00. The statistic is the 75th percentile, not
+      // the median: a thin 28px caption stroke is mostly edge pixels at
+      // 4px/prototype resolution, and edge pixels read as a low implied
+      // alpha, which dragged the median under 0.75 and kept the caption
+      // masked (live test 2026-11-28e: title clean, caption still
+      // masked). An opaque mark always has SOME fully-opaque interior
+      // pixels, so its upper quartile is ~1.0; a semi-transparent mark
+      // has none, so its upper quartile stays low. A solid logo is
+      // exempt (bigMatch) — logos are often opaque, and SAM2 is the
       // fallback if one is wrongly dropped. No samples (mark matches
       // the background) means keep: never drop on missing evidence.
       alphas.sort((a, b) => a - b);
-      if (alphas[alphas.length >> 1] >= 0.75) { droppedOpaque++; continue; }
+      const p75 = alphas[Math.floor(0.75 * (alphas.length - 1))];
+      if (p75 >= 0.75) { droppedOpaque++; continue; }
     }
     selected++;
     for (let k = 0; k < cells.length; k += 2) {

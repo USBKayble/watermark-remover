@@ -136,12 +136,18 @@ main thread (app.js)                  worker.js (classic worker)
     still count) — but that alone was not enough: live test 2026-11-28d
     matched 63 of 65 instances and the sample's title and caption were
     still masked, because the box genuinely contains them. So glyph-sized
-    instances also pass an opacity test: the median implied alpha of the
-    instance's pixels against a radius-25 local blur must be < 0.75
-    (watermark = blend toward the background, opaque text = 1.0;
-    measured on the exact sample image 2026-11-28: watermark median
-    0.38, title/caption median 1.00). Solid logos are exempt from the
-    opacity test. The mask is assembled per instance and is **never
+    instances also pass an opacity test: the 75th percentile of the
+    instance's pixels' implied alpha against a radius-25 local blur
+    must be < 0.75 (watermark = blend toward the background, opaque
+    text = 1.0; measured on the exact sample image 2026-11-28: watermark
+    median 0.38, p90 0.62; title/caption median 1.00). The statistic is
+    the 75th percentile, not the median: a thin 28px caption stroke is
+    mostly edge pixels at 4px/prototype resolution, and edge pixels read
+    as a low implied alpha, which dragged the median under 0.75 and kept
+    the caption masked in the 2026-11-28e live test (title clean, caption
+    still masked). An opaque mark always has SOME fully-opaque interior
+    pixels, so its upper quartile is ~1.0; a semi-transparent mark has
+    none. Solid logos are exempt from the opacity test. The mask is assembled per instance and is **never
     clipped to the YOLO box** — the box only picks instances, it does
     not bound them. Verified locally 2026-11-28 (onnxruntime 1.32,
     replica sample): 57 instances after score>0.5 + NMS 0.5; circle as
