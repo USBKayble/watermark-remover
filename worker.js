@@ -51,7 +51,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-28b';
+const WORKER_VERSION = '2026-11-28c';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -525,8 +525,12 @@ async function samSegmentBox(box, srcW, srcH) {
 // (bbox w and h each <= 30% of the box's), a solid logo's bbox roughly
 // equals the box (IoU >= 0.5). A background shape inside the box fails
 // both — the circle is 45% of the box width with IoU 0.26, the rectangle
-// 57% with IoU 0.11 — so neither is selected. If no instance matches a
-// box, that box falls back to the SAM2 + stroke path.
+// 57% with IoU 0.11 — so neither is selected. The instance must also
+// touch the box (expanded 5% per side, so glyphs straddling its edge
+// still count): size alone selected everything small anywhere in the
+// image, and live test 2026-11-28b matched 64 of 65 instances including
+// the sample's own caption text far outside the box. If no instance
+// matches a box, that box falls back to the SAM2 + stroke path.
 const FASTSAM_SIZE = 1024, FASTSAM_PROTO = 256, FASTSAM_COEFFS = 32;
 let fastsamSession = null;
 
@@ -606,6 +610,17 @@ function fastSamMaskForBox(fs, box, srcW, srcH) {
     const smallPiece = ib.w <= 0.30 * box.w && ib.h <= 0.30 * box.h;
     const bigMatch = boxIoU(ib, box) >= 0.5;
     if (!smallPiece && !bigMatch) continue;
+    // The instance must also touch the YOLO box: size alone selected
+    // everything small anywhere in the image — live test 2026-11-28
+    // (worker 2026-11-28b) matched 64 of 65 instances, including the
+    // sample's own caption text far outside the box. Expand the box 5%
+    // per side so glyphs straddling its edge still count (the box
+    // under-covers the watermark by design), but a fully outside
+    // instance is rejected.
+    const ex = { x: box.x - 0.05 * box.w, y: box.y - 0.05 * box.h, w: box.w * 1.1, h: box.h * 1.1 };
+    const ox = Math.min(ib.x + ib.w, ex.x + ex.w) - Math.max(ib.x, ex.x);
+    const oy = Math.min(ib.y + ib.h, ex.y + ex.h) - Math.max(ib.y, ex.y);
+    if (ox <= 0 || oy <= 0) continue;
     selected++;
     // Instance box in prototype space, clamped.
     const px0 = Math.max(0, Math.floor(inst.box.x / step)), py0 = Math.max(0, Math.floor(inst.box.y / step));

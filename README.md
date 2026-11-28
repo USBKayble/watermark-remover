@@ -129,13 +129,24 @@ main thread (app.js)                  worker.js (classic worker)
     <= 30% of the box's) or an instance whose bbox roughly equals the box
     (IoU >= 0.5, solid logo). Background shapes inside the box fail both:
     on a replica of the sample the circle is 45% of the box width with
-    IoU 0.26, the rectangle 57% with IoU 0.11. The mask is assembled
-    per instance and is **never clipped to the YOLO box** — the box only
-    picks instances, it does not bound them. Verified locally 2026-11-28
-    (onnxruntime 1.32, replica sample): 57 instances after score>0.5 +
-    NMS 0.5; circle as one instance, diagonal text as per-letter
-    instances. Masks are computed only inside each instance's own box in
-    prototype space, so per-letter assembly is cheap.
+    IoU 0.26, the rectangle 57% with IoU 0.11. The instance must also
+    touch the box (expanded 5% per side, so glyphs straddling its edge
+    still count): size alone selected everything small anywhere in the
+    image — the first live test matched 64 of 65 instances, including
+    the sample's own caption text far outside the box (fixed in worker
+    2026-11-28c). The mask is assembled per instance and is **never
+    clipped to the YOLO box** — the box only picks instances, it does
+    not bound them. Verified locally 2026-11-28 (onnxruntime 1.32,
+    replica sample): 57 instances after score>0.5 + NMS 0.5; circle as
+    one instance, diagonal text as per-letter instances. Masks are
+    computed only inside each instance's own box in prototype space, so
+    per-letter assembly is cheap. Live test 2026-11-28 (worker
+    2026-11-28b, cloud browser, WASM): 65 instances, box mask 41,520 px
+    (64 instances), total 70,124 px (8.9%) — diagonal text fully covered
+    including the final K, rectangle and circle interiors clean, no stray
+    red on gradient. Mask edges are stepped/blocky with a few-px halo:
+    prototypes are 256x256, so each mask pixel is a 4px block at scale 1,
+    plus the final 3px dilate.
   - If FastSAM matches no instance for a box, that box falls back to
     SAM2 + stroke below; if FastSAM fails to load/run, the whole job
     falls back. A FastSAM mask is never unioned with the stroke mask —
