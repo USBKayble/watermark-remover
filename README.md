@@ -178,6 +178,12 @@ main thread (app.js)                  worker.js (classic worker)
   - SAM 2.0, 38.9M params, Apache 2.0. Files: `encoder.onnx`,
     `encoder.with_runtime_opt.ort` (WebGPU-optimised), `decoder.onnx`,
     `config.json`. Total repo ~289 MB (HF API).
+  - **Mobile gate (2026-11-28):** the SAM2 fallback is skipped on
+    coarse-pointer (touch) devices. A 894x1280 comic crashed the tab on
+    iPhone during Auto-detect: FastSAM produced 29 instances but none
+    matched the "@ba.annan" box, so Auto fell through to SAM2 — ~70s
+    load on WASM, tab killed. On touch devices Auto falls back to the
+    stroke mask instead; an explicit "SAM2 only" mask mode still loads it.
   - Encoder: `image` Float32 `[1,3,1024,1024]` (normalised RGB) →
     `image_embed`, `high_res_feats_0`, `high_res_feats_1`.
     Typical encoder 2–3 s on WebGPU.

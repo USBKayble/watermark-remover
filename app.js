@@ -74,7 +74,7 @@ function ensureWorker() {
     // ?v= cache-bust: GitHub Pages caches worker.js ~10 min and a hard
     // reload did not reliably fetch the new copy on 2026-11-27. Bump this
     // with WORKER_VERSION in worker.js on every worker change.
-    worker = new Worker('worker.js?v=20261128h');
+    worker = new Worker('worker.js?v=20261128i');
   } catch (e) {
     throw new Error('Web Worker could not start (' + e.message + '). Serve the site over http(s) — file:// will not work.');
   }
@@ -180,15 +180,19 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && jobRunni
 
 // ---------- state ----------
 let srcData = null, srcW = 0, srcH = 0, srcName = '';
+// Working copy for detection/masking, capped at 2048px on the longest
+// edge (see setImage). Display, brush, remove and download stay full
+// resolution; only detect + mask run on this copy.
+let workData = null, workW = 0, workH = 0;
 let resultData = null;
 let mask = null; // Uint8Array, 1 = remove, original resolution
 let boxes = []; // {x,y,w,h,score,active}
 let zoom = 1, zoomMode = 'fit';
 let sliderPos = 50;
 
-function imagePayload(data) {
+function imagePayload(data, w, h) {
   const copy = new Uint8ClampedArray(data);
-  return { buffer: copy.buffer, width: srcW, height: srcH };
+  return { buffer: copy.buffer, width: w, height: h };
 }
 
 // ---------- viewer ----------
@@ -279,6 +283,21 @@ function setImage(data, w, h, name, info) {
   resultData = null; mask = new Uint8Array(w * h); boxes = [];
   drawImageData(baseCanvas, srcData, w, h);
   drawImageData(resultCanvas, srcData, w, h);
+  // Working copy for detection/masking, capped at 2048px on the longest
+  // edge. The mask job builds several full-size Float32 planes
+  // (luminance + radius-25 blur + edge refinement) and a 48MP phone
+  // photo is ~195MB per plane — that is what killed the tab on mobile
+  // during Auto-detect, on large images only. At 2048px every plane is
+  // under ~17MB. Display, brush, remove and download stay full
+  // resolution; the mask is upscaled back to full resolution after the
+  // mask job. Detection downsamples to 640/1024 and inpainting crops
+  // to 512 anyway, so 2048 loses nothing the pipeline can use.
+  const WORK_MAX = 2048;
+  const ws = Math.max(1, Math.max(w, h) / WORK_MAX);
+  workW = Math.max(1, Math.round(w / ws)); workH = Math.max(1, Math.round(h / ws));
+  const wc = document.createElement('canvas'); wc.width = workW; wc.height = workH;
+  wc.getContext('2d').drawImage(baseCanvas, 0, 0, workW, workH);
+  workData = new Uint8ClampedArray(wc.getContext('2d').getImageData(0, 0, workW, workH).data);
   renderMaskOverlay(); renderBoxesOverlay();
   $('viewer-empty').style.display = 'none';
   $('image-info').textContent = info;
@@ -458,6 +477,22 @@ $('dilate').addEventListener('click', async () => {
   }
 });
 
+// Nearest-neighbour upscale of a work-resolution mask to full
+// resolution. Returns { mask, count }.
+function upscaleMask(workMask, ww, wh, fw, fh) {
+  const out = new Uint8Array(fw * fh);
+  let count = 0;
+  for (let y = 0; y < fh; y++) {
+    const sy = Math.min(wh - 1, (y * wh / fh) | 0);
+    for (let x = 0; x < fw; x++) {
+      const sx = Math.min(ww - 1, (x * ww / fw) | 0);
+      const v = workMask[sy * ww + sx];
+      out[y * fw + x] = v; count += v;
+    }
+  }
+  return { mask: out, count };
+}
+
 // ---------- auto-detect + mask (worker) ----------
 async function rebuildMask() {
   const active = boxes.filter(b => b.active);
@@ -468,14 +503,22 @@ async function rebuildMask() {
     return;
   }
   try {
-    const payload = imagePayload(srcData);
+    // Mask on the working copy, boxes mapped down to work coordinates;
+    // the returned mask is upscaled to full resolution for brush/remove.
+    // allowSam2 is false on touch devices: SAM2 is ~289MB and its lazy
+    // load killed the tab on iOS (Nov 28, 894x1280 image, FastSAM matched
+    // nothing). Auto then falls back to the stroke mask instead.
+    const sx = srcW / workW, sy = srcH / workH;
+    const payload = imagePayload(workData, workW, workH);
+    const workBoxes = active.map(b => Object.assign({}, b, { x: b.x / sx, y: b.y / sy, w: b.w / sx, h: b.h / sy }));
     const res = await runJob('mask',
-      { image: payload.buffer, width: srcW, height: srcH, boxes: active, mode: getMaskMode() },
+      { image: payload.buffer, width: workW, height: workH, boxes: workBoxes, mode: getMaskMode(), allowSam2: !window.matchMedia('(pointer: coarse)').matches },
       [payload.buffer], { stage: 'Building mask' });
-    mask = new Uint8Array(res.mask);
+    const up = upscaleMask(new Uint8Array(res.mask), workW, workH, srcW, srcH);
+    mask = up.mask;
     renderMaskOverlay();
     setStep(3);
-    setStatus('Mask ready: ' + res.count + ' px. Review the red overlay, brush to fix, then Remove.');
+    setStatus('Mask ready: ' + up.count + ' px. Review the red overlay, brush to fix, then Remove.');
   } catch (e) {
     if (e.cancelled) { setStatus('Masking cancelled.'); return; }
     toast('Masking failed: ' + e.message, 'error');
@@ -487,11 +530,15 @@ $('detect').addEventListener('click', async () => {
   const threshold = +$('threshold').value;
   const doDetect = async () => {
     try {
-      const payload = imagePayload(srcData);
+      // Detect on the working copy; boxes come back in work
+      // coordinates and are scaled up to full resolution for display
+      // and the mask job's box list.
+      const payload = imagePayload(workData, workW, workH);
       const res = await runJob('detect',
-        { image: payload.buffer, width: srcW, height: srcH, threshold },
+        { image: payload.buffer, width: workW, height: workH, threshold },
         [payload.buffer], { stage: 'Detecting watermarks' });
-      boxes = res.boxes.map(b => Object.assign({}, b, { active: true }));
+      const sx = srcW / workW, sy = srcH / workH;
+      boxes = res.boxes.map(b => Object.assign({}, b, { x: b.x * sx, y: b.y * sy, w: b.w * sx, h: b.h * sy, active: true }));
       renderBoxes(); renderBoxesOverlay();
       if (!boxes.length) {
         setStatus('No watermark detected above ' + threshold + '. Lower the threshold, or brush a mask by hand.');
@@ -532,7 +579,7 @@ async function runRemove() {
   const t0 = performance.now();
   const doRemove = async () => {
     try {
-      const payload = imagePayload(base);
+      const payload = imagePayload(base, srcW, srcH);
       const maskCopy = new Uint8Array(mask);
       const res = await runJob('remove',
         {

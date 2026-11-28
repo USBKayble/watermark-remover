@@ -120,13 +120,26 @@ fieldset legend { font-size: 0.9rem; margin-bottom: 6px; padding: 0; }
 }
 .btn-primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); width: 100%; }
 .btn-primary:not(:disabled):hover { background: var(--accent-strong); }
+/* The primary action must stay visibly primary even while disabled, so
+   its shape reads as the main CTA before a mask exists. */
+.btn-primary:disabled { opacity: 0.6; }
+/* Primary call-to-action (Remove watermark): full width, taller, larger,
+   with a soft accent glow so it cannot be missed next to its secondary
+   neighbours. */
+.btn-cta { padding: 13px 16px; font-size: 1.05rem; margin-top: 4px; box-shadow: 0 2px 14px rgba(77, 141, 247, 0.35); }
 .btn-ghost { background: transparent; border-color: var(--border); color: var(--text); width: 100%; margin-top: 8px; }
 .btn-ghost:not(:disabled):hover { background: var(--surface-2); }
 .btn-danger { background: #3a1d1d; border-color: #6b2b2b; color: #ffb4b4; }
 .btn-row { display: flex; gap: 8px; margin-top: 10px; }
 .btn-row button { flex: 1; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; }
 .btn-row button:not(:disabled):hover { background: var(--surface-3); }
-#download { margin-top: 10px; }
+/* BUG FIX 2026-11-28: `.btn-row button` (specificity 0,1,1) beat
+   `.btn-primary` (0,1,0) on background, so the Remove button — a primary
+   inside a btn-row — rendered flat grey, identical to its secondary
+   neighbour "Second pass". That is why it was hard to see. A primary
+   inside a row keeps its accent. */
+.btn-row .btn-primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.btn-row .btn-primary:not(:disabled):hover { background: var(--accent-strong); }
 .advanced { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px; }
 .advanced summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; }
 
@@ -247,4 +260,11 @@ footer { max-width: 1440px; margin: 0 auto; padding: 0 20px 24px; color: var(--f
 @media (max-width: 520px) {
   .stepper li .step-label { display: none; }
   .stepper li { justify-content: center; }
+  /* Secondary rows wrap instead of squeezing two buttons into 360px. */
+  .btn-row { flex-wrap: wrap; }
+  .btn-row button { flex: 1 1 140px; }
+  /* Thumb-sized touch targets. */
+  .viewer-tools button { min-width: 40px; height: 40px; }
+  .segmented button { padding: 10px 6px; }
+  .btn-cta { padding: 14px 16px; }
 }

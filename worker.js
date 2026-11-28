@@ -51,7 +51,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-28h';
+const WORKER_VERSION = '2026-11-28i';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -774,6 +774,14 @@ async function maskJob(id, p) {
   const srcW = p.width, srcH = p.height;
   const rgba = new Uint8ClampedArray(p.image);
   const mode = p.mode || 'auto';
+  // SAM2 is ~289MB of weights: on a phone it can kill the tab while it
+  // loads. Confirmed Nov 28 on a 894x1280 image — FastSAM matched
+  // nothing for the "@ba.annan" box, Auto fell through to SAM2, ~70s
+  // load on WASM, tab died on iOS. app.js passes allowSam2=false on
+  // coarse-pointer (touch) devices, so Auto falls back to the stroke
+  // mask there instead. An explicit "SAM2 only" mask mode still loads
+  // it: that is the user's choice.
+  const allowSam2 = mode === 'sam' || p.allowSam2 !== false;
   const boxes = (p.boxes || []).filter(b => b.active !== false);
   const mask = new Uint8Array(srcW * srcH);
   // FastSAM is the mask source in Auto mode: one segment-everything run
@@ -826,7 +834,9 @@ async function maskJob(id, p) {
       }
     }
     if (!m && mode !== 'edge') {
-      if (await ensureSam()) {
+      if (!allowSam2) {
+        log(id, 'SAM2 fallback skipped on this device (too heavy for mobile memory); using edge refinement only.');
+      } else if (await ensureSam()) {
         try { m = await samSegmentBox(box, srcW, srcH); } catch (e) { log(id, 'SAM2 box failed: ' + e.message); }
         if (m) log(id, 'SAM2 mask for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + maskPixelCount(m) + ' px');
       }

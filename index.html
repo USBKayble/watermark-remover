@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Watermark Remover — local, in-browser</title>
 <meta name="description" content="Remove generic watermarks from images entirely in your browser. No upload, no server — Moebius inpainting, YOLO26 detection, FastSAM masking.">
-<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="styles.css?v=20261128i">
 </head>
 <body>
 <header class="topbar">
@@ -102,7 +102,7 @@
           <button type="button" data-value="sam" aria-pressed="false" title="SAM2 solid body only">SAM2 only</button>
           <button type="button" data-value="edge" aria-pressed="false" title="Edge / alpha refinement only, no SAM2">Edge only</button>
         </div>
-        <p class="hint">Auto: FastSAM segments each watermark into instances and the mask is assembled from those, not clipped to the detection box. No plain rectangle is ever used as the final mask.</p>
+        <p class="hint">Auto: FastSAM segments each watermark into instances and the mask is assembled from those, not clipped to the detection box. No plain rectangle is ever used as the final mask. On phones the SAM2 fallback is skipped (too heavy) and edge refinement is used instead.</p>
       </fieldset>
       <ul id="boxes" class="box-list"></ul>
     </section>
@@ -146,11 +146,11 @@
           <button id="seed-random" type="button" title="Pick a random seed">Random</button>
         </div>
       </details>
+      <button id="remove" type="button" class="btn-primary btn-cta" disabled>Remove watermark</button>
       <div class="btn-row">
-        <button id="remove" type="button" class="btn-primary" disabled>Remove watermark</button>
         <button id="remove-again" type="button" disabled>Second pass</button>
+        <button id="download" type="button" disabled>Download result PNG</button>
       </div>
-      <button id="download" type="button" class="btn-primary" disabled>Download result PNG</button>
       <p class="hint" id="timing" aria-live="polite"></p>
     </section>
 
@@ -181,6 +181,6 @@
 </footer>
 
 <!-- ?v= cache-bust: Pages caches app.js ~10 min; bump with worker version -->
-<script src="app.js?v=20261128h"></script>
+<script src="app.js?v=20261128i"></script>
 </body>
 </html>
