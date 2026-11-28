@@ -34,7 +34,7 @@ single-threaded WASM/CPU and will be much slower.
    (graphics/logos); text also gets an edge/alpha refinement inside the box.
    Brush add/erase is the manual fallback. Masks are dilated 6 px and
    feathered at paste-back.
-4. **Remove & download** — Big-LaMa (default, works) or Moebius (currently broken in-browser — see below). Work is
+4. **Remove & download** — Moebius (default) or Big-LaMa (fast fallback). Work is
    done on a crop around the mask, at 512×512, and only masked pixels are
    pasted back. "Second pass" repeats with the same mask on the current result.
    Download is a PNG at the original resolution. Drag the divider to compare
@@ -146,9 +146,13 @@ main thread (app.js)                  worker.js (classic worker)
   leaving a faint logo edge, which is what ClearPix left behind.
 - No plain rectangle is ever used as the final mask.
 
-### 3. Inpainting — Moebius (BROKEN in-browser as of 2026-11-27, live-tested)
+### 3. Inpainting — Moebius (WORKS — live-tested 2026-11-27, fixed same day)
 
-**Live test, 2026-11-27, Chrome on Windows, sample image:** Moebius UNet session creation fails on WebGPU *and* on WASM (after the WebGPU→WASM retry), in 3–4s, with a bare numeric throw that changes every run (1844276208, 1876515704, 2806145384, 551303824, 3705454848 — not stable codes, looks like a thrown pointer/address). VAE encoder loads from cache fine; the 907 MB UNet is the one that fails. Not yet diagnosed — candidates: 907 MB fp32 model too heavy for ort-web 1.20.1 session creation in a worker, graphOptimizationLevel 'all', or a bad export. Moebius stays in the UI as an option, but is NOT the default.
+**Live test, 2026-11-27, Chrome on Windows, sample image:** after the fixes below, Moebius completed end-to-end: **"Done in 206.1s with moebius"**, result shown, download enabled (Simon Willison's own demo took 179.4s on the same machine). It is the default engine again.
+
+What was wrong, in order:
+1. **ORT 1.20.1 + resident detection models:** UNet session creation threw a bare numeric code that changed every run (1844276208, 1876515704, 2806145384, 551303824, 3705454848). Fixed by upgrading onnxruntime-web to 1.27.0 (Simon's demo version) and releasing the YOLO26/SAM2 sessions before loading Moebius (commit 0a7b7d58).
+2. **Latent-size bug (the real one):** with sessions fixed, Moebius denoised to step 13/19 then failed at decode with "Tensor's size(16384) does not match data length(1048576)". Root cause: `moebiusRun` reused the image-plane variable `plane` (512×512) for the starting latents, so they were 1,048,576 numbers instead of 4×64×64 = 16,384. The UNet only reads the first 16,384, so denoising looked fine until the decoder built a [1,4,64,64] tensor from the million-long array. Fixed by using the latent plane explicitly (commit 4edaf4b5).
 
 ### 3b. Inpainting — Big-LaMa (default, WORKS — live-tested 2026-11-27)
 
