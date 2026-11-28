@@ -41,7 +41,9 @@ single-threaded WASM/CPU and will be much slower.
 4. **Remove & download** — Moebius (default) or Big-LaMa (fast fallback). Work is
    done on a crop around the mask, at 512×512, and only masked pixels are
    pasted back. "Second pass" repeats with the same mask on the current result.
-   Download is a PNG at the original resolution. Drag the divider to compare
+   The Moebius seed is random every run unless you type one (blank = new
+   random seed; the seed actually used is written back into the field and
+   shown in the status, so a good result is reproducible). Download is a PNG at the original resolution. Drag the divider to compare
    before / after; zoom Fit / 100% / + / −.
 
 Esc cancels a running job. The page stays responsive while a job runs — see

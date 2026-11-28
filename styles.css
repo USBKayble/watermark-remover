@@ -95,6 +95,13 @@ input[type="number"] {
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 6px 10px; width: 100%;
 }
+.seed-row { display: flex; gap: 8px; }
+.seed-row input { flex: 1; min-width: 0; }
+.seed-row button {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 6px 12px; color: var(--text); font-size: 0.9rem; white-space: nowrap; cursor: pointer;
+}
+.seed-row button:hover { background: var(--surface-3); }
 fieldset { border: 0; margin: 12px 0 0; padding: 0; }
 fieldset legend { font-size: 0.9rem; margin-bottom: 6px; padding: 0; }
 

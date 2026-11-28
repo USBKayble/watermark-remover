@@ -74,7 +74,7 @@ function ensureWorker() {
     // ?v= cache-bust: GitHub Pages caches worker.js ~10 min and a hard
     // reload did not reliably fetch the new copy on 2026-11-27. Bump this
     // with WORKER_VERSION in worker.js on every worker change.
-    worker = new Worker('worker.js?v=20261128c');
+    worker = new Worker('worker.js?v=20261128d');
   } catch (e) {
     throw new Error('Web Worker could not start (' + e.message + '). Serve the site over http(s) — file:// will not work.');
   }
@@ -511,6 +511,15 @@ $('detect').addEventListener('click', async () => {
 });
 
 // ---------- remove (worker) ----------
+// Moebius seed: blank = a fresh random seed every run (2026-11-28 — the
+// field used to default to 42, so every Remove produced the same noise).
+// A typed seed is used as-is, so a good result is reproducible: the seed
+// actually used is written back into the field and shown in the status.
+function randomSeed() {
+  const a = new Uint32Array(1);
+  crypto.getRandomValues(a);
+  return a[0];
+}
 async function runRemove() {
   if (!mask) { toast('Load an image first.', 'error'); return; }
   let count = 0;
@@ -518,6 +527,8 @@ async function runRemove() {
   if (!count) { toast('Mask is empty — run Auto-detect or brush a mask first.', 'error'); setStatus('Mask is empty — run Auto-detect or brush a mask first.'); return; }
   const engine = getEngine();
   const base = resultData || srcData;
+  const seed = $('seed').value === '' ? randomSeed() : (+$('seed').value >>> 0);
+  $('seed').value = seed; // show the seed actually used
   const t0 = performance.now();
   const doRemove = async () => {
     try {
@@ -527,7 +538,7 @@ async function runRemove() {
         {
           image: payload.buffer, width: srcW, height: srcH,
           mask: maskCopy.buffer, engine,
-          steps: +$('steps').value, guidance: +$('cfg').value, seed: +$('seed').value,
+          steps: +$('steps').value, guidance: +$('cfg').value, seed,
         },
         [payload.buffer, maskCopy.buffer], { stage: 'Removing watermark' });
       resultData = new Uint8ClampedArray(res.image);
@@ -537,7 +548,7 @@ async function runRemove() {
       const secs = ((performance.now() - t0) / 1000).toFixed(1);
       timingEl.textContent = 'Last remove: ' + secs + 's (' + engine + ')';
       setStep(4);
-      setStatus('Done in ' + secs + 's with ' + engine + '. Drag the divider to compare. Download is at original resolution.');
+      setStatus('Done in ' + secs + 's with ' + engine + (engine === 'moebius' ? ' (seed ' + seed + ')' : '') + '. Drag the divider to compare. Download is at original resolution.');
       toast('Watermark removed in ' + secs + 's.', 'success');
     } catch (e) {
       if (e.cancelled) { setStatus('Remove cancelled.'); return; }
@@ -550,6 +561,7 @@ async function runRemove() {
 }
 $('remove').addEventListener('click', runRemove);
 $('remove-again').addEventListener('click', runRemove);
+$('seed-random').addEventListener('click', () => { $('seed').value = randomSeed(); });
 $('download').addEventListener('click', () => {
   if (!resultData) return;
   resultCanvas.toBlob((blob) => {

@@ -51,7 +51,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-28c';
+const WORKER_VERSION = '2026-11-28d';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -867,7 +867,11 @@ async function moeUnetCFG(latents, mask64, maskedLat, t, guidance) {
   return cfg;
 }
 async function moebiusRun(id, rgba512, maskBin, opts) {
-  const steps = opts.steps || 20, guidance = opts.guidance == null ? 2.5 : opts.guidance, seed = opts.seed == null ? 42 : opts.seed;
+  // 2026-11-28: the seed used to default to 42 in app.js, so every run
+  // produced identical noise. A null seed now gets a fresh random one
+  // here too, so no caller can silently reuse a fixed seed.
+  const steps = opts.steps || 20, guidance = opts.guidance == null ? 2.5 : opts.guidance, seed = opts.seed == null ? crypto.getRandomValues(new Uint32Array(1))[0] : opts.seed;
+  log(id, 'Moebius seed: ' + seed + ', ' + steps + ' steps, CFG ' + guidance);
   const ddim = makeDDIM(steps);
   progress(id, 'Encoding image', 0, 0);
   const imgCHW = rgbaToCHW(rgba512);

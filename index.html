@@ -140,8 +140,11 @@
         <input id="steps" type="range" min="10" max="30" step="1" value="20">
         <label class="field-label" for="cfg">Guidance (CFG) <output id="cfg-v">2.5</output></label>
         <input id="cfg" type="range" min="1" max="5" step="0.5" value="2.5">
-        <label class="field-label" for="seed">Seed</label>
-        <input id="seed" type="number" min="0" value="42">
+        <label class="field-label" for="seed">Seed <output id="seed-v">random each run</output></label>
+        <div class="seed-row">
+          <input id="seed" type="number" min="0" placeholder="Random">
+          <button id="seed-random" type="button" title="Pick a random seed">Random</button>
+        </div>
       </details>
       <div class="btn-row">
         <button id="remove" type="button" class="btn-primary" disabled>Remove watermark</button>
@@ -178,6 +181,6 @@
 </footer>
 
 <!-- ?v= cache-bust: Pages caches app.js ~10 min; bump with worker version -->
-<script src="app.js?v=20261128c"></script>
+<script src="app.js?v=20261128d"></script>
 </body>
 </html>
