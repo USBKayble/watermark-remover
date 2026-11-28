@@ -107,6 +107,14 @@ main thread (app.js)                  worker.js (classic worker)
   edge to 640, pad to 640, rescale 1/255, no normalisation. The worker does
   this letterboxing itself (grey 114 padding, Ultralytics convention) so
   the box mapping back to the original image is exact.
+- **Fixed 640 input, tiled detection (2026-11-28):** the ONNX graph has a
+  fixed input `[1,3,640,640]` and output `[1,300,6]` — the size cannot be
+  raised. Instead, images with a side over 1280px are detected per tile:
+  1280px tiles with 256px overlap (tile grows so the grid stays ≤3×3),
+  boxes merged with a global IoU 0.5 NMS. Verified locally Nov 28 on the
+  real comic (2x upscale): whole-frame score 0.68, tiled 0.79; tight
+  640 crop 0.80 vs 0.67 at native size. Images ≤1280 run as one tile,
+  unchanged.
 - **LIVE FIX 2026-11-27:** the ONNX model actually returns `[1,300,6]`,
   not the card's `[1,300,5]`. The 6th column is the class id. The worker
   accepts 5- or 6-column rows in `[1,N,C]`, `[1,C,N]` or `[N,C]` layout,

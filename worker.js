@@ -51,7 +51,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-28i';
+const WORKER_VERSION = '2026-11-28j';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -336,16 +336,14 @@ function yoloLetterbox(rgba, srcW, srcH) {
   }
   return { input, rect: { x, y, w, h, scale } };
 }
-async function detectJob(id, p) {
-  await loadYolo(id);
-  const srcW = p.width, srcH = p.height;
-  const rgba = new Uint8ClampedArray(p.image);
-  progress(id, 'Running YOLO26 detection', 0, 0);
-  const { input, rect } = yoloLetterbox(rgba, srcW, srcH);
+// One YOLO26 run over a single image (whole frame or one tile). Returns
+// boxes in that image's own pixel coordinates, already thresholded.
+async function yoloRunOnce(id, rgba, w, h, threshold, quiet) {
+  const { input, rect } = yoloLetterbox(rgba, w, h);
   const out = await yoloSession.run({ images: new ort.Tensor('float32', input, [1, 3, 640, 640]) });
   const key = Object.keys(out)[0];
   const tensor = out[key];
-  log(id, 'YOLO output "' + key + '" dims=[' + tensor.dims.join(',') + ']');
+  if (!quiet) log(id, 'YOLO output "' + key + '" dims=[' + tensor.dims.join(',') + ']');
   const d = tensor.dims, arr = tensor.data;
   let cols = 0, rows = [];
   const readRow = (i, c) => { const r = []; for (let j = 0; j < c; j++) r.push(arr[i * c + j]); return r; };
@@ -361,9 +359,11 @@ async function detectJob(id, p) {
   } else {
     throw new Error('Unexpected YOLO output shape [' + d.join(',') + '] — manual brush is the fallback.');
   }
-  const topRaw = rows.slice().sort((a, b) => (b[4] || 0) - (a[4] || 0)).slice(0, 3)
-    .map(r => '[' + r.map(v => Number(v).toFixed(3)).join(', ') + ']').join(' ');
-  log(id, 'YOLO rows: ' + cols + ' cols, top scores: ' + topRaw);
+  if (!quiet) {
+    const topRaw = rows.slice().sort((a, b) => (b[4] || 0) - (a[4] || 0)).slice(0, 3)
+      .map(r => '[' + r.map(v => Number(v).toFixed(3)).join(', ') + ']').join(' ');
+    log(id, 'YOLO rows: ' + cols + ' cols, top scores: ' + topRaw);
+  }
   const SIZE = 640;
   const toPx = (v) => (v <= 1.5 ? v * SIZE : v);
   const plausible = (fmt) => {
@@ -373,37 +373,89 @@ async function detectJob(id, p) {
       const s = r[4];
       if (s == null) continue;
       total++;
-      let cx, cy, w, h;
+      let cx, cy, w2, h2;
       if (fmt === 'corners') {
         const x1 = toPx(r[0]), y1 = toPx(r[1]), x2 = toPx(r[2]), y2 = toPx(r[3]);
         if (!(x2 > x1 && y2 > y1)) continue;
-        cx = (x1 + x2) / 2; cy = (y1 + y2) / 2; w = x2 - x1; h = y2 - y1;
+        cx = (x1 + x2) / 2; cy = (y1 + y2) / 2; w2 = x2 - x1; h2 = y2 - y1;
       } else {
-        cx = toPx(r[0]); cy = toPx(r[1]); w = toPx(r[2]); h = toPx(r[3]);
+        cx = toPx(r[0]); cy = toPx(r[1]); w2 = toPx(r[2]); h2 = toPx(r[3]);
       }
-      if (w > 0 && h > 0 && w <= SIZE && h <= SIZE && cx >= -w / 2 && cx <= SIZE + w / 2 && cy >= -h / 2 && cy <= SIZE + h / 2) ok++;
+      if (w2 > 0 && h2 > 0 && w2 <= SIZE && h2 <= SIZE && cx >= -w2 / 2 && cx <= SIZE + w2 / 2 && cy >= -h2 / 2 && cy <= SIZE + h2 / 2) ok++;
     }
     return total ? ok / total : 0;
   };
   const pc = plausible('centre'), pk = plausible('corners');
   const fmt = pk > pc ? 'corners' : 'centre';
-  log(id, 'YOLO format: ' + fmt + ' (centre ' + pc.toFixed(2) + ' vs corners ' + pk.toFixed(2) + ')');
-  const threshold = p.threshold == null ? 0.5 : p.threshold;
+  if (!quiet) log(id, 'YOLO format: ' + fmt + ' (centre ' + pc.toFixed(2) + ' vs corners ' + pk.toFixed(2) + ')');
   const boxes = [];
   for (const row of rows) {
-    let cx, cy, w, h;
+    let cx, cy, w2, h2;
     if (fmt === 'corners') {
       const x1 = toPx(row[0]), y1 = toPx(row[1]), x2 = toPx(row[2]), y2 = toPx(row[3]);
-      cx = (x1 + x2) / 2; cy = (y1 + y2) / 2; w = x2 - x1; h = y2 - y1;
+      cx = (x1 + x2) / 2; cy = (y1 + y2) / 2; w2 = x2 - x1; h2 = y2 - y1;
     } else {
-      cx = toPx(row[0]); cy = toPx(row[1]); w = toPx(row[2]); h = toPx(row[3]);
+      cx = toPx(row[0]); cy = toPx(row[1]); w2 = toPx(row[2]); h2 = toPx(row[3]);
     }
     let score = row[4];
     if (score < 0 || score > 1) score = 1 / (1 + Math.exp(-row[4]));
     if (!(score >= threshold)) continue;
-    const x = (cx - w / 2 - rect.x) / rect.scale;
-    const y = (cy - h / 2 - rect.y) / rect.scale;
-    boxes.push({ x: Math.max(0, x), y: Math.max(0, y), w: Math.min(srcW, w / rect.scale), h: Math.min(srcH, h / rect.scale), score });
+    const x = (cx - w2 / 2 - rect.x) / rect.scale;
+    const y = (cy - h2 / 2 - rect.y) / rect.scale;
+    boxes.push({ x: Math.max(0, x), y: Math.max(0, y), w: Math.min(w, w2 / rect.scale), h: Math.min(h, h2 / rect.scale), score });
+  }
+  return boxes;
+}
+function cropRGBA(rgba, srcW, srcH, x, y, w, h) {
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let yy = 0; yy < h; yy++) {
+    const si = ((y + yy) * srcW + x) * 4, di = yy * w * 4;
+    out.set(rgba.subarray(si, si + w * 4), di);
+  }
+  return out;
+}
+// Tile grid for YOLO. The model has a FIXED 640x640 input (verified
+// Nov 28 from the ONNX graph: input [1,3,640,640], output [1,300,6]),
+// so the input size itself cannot be raised. Tiling is the uncap:
+// each tile is letterboxed to 640 on its own, so a small watermark in
+// a big image is seen at ~2x the relative size it would get from one
+// 640 run over the whole frame. Local test Nov 28 on the real comic
+// (2x upscale): whole-frame score 0.68, tiled score 0.79; tight crop
+// 0.80 vs 0.67 at native size. Tiles are 1280px with 256px overlap;
+// the tile grows so the grid never exceeds 3x3 (9 runs). Images
+// <=1280 on the long side run exactly as before (one tile).
+function yoloTiles(w, h) {
+  const OVERLAP = 256;
+  let tile = 1280;
+  const axisCount = (len) => Math.ceil((len - tile) / (tile - OVERLAP)) + 1;
+  while (axisCount(w) > 3 || axisCount(h) > 3) tile += 256;
+  const axis = (len) => {
+    if (len <= tile) return [0];
+    const pos = [];
+    for (let p = 0; p + tile < len; p += tile - OVERLAP) pos.push(p);
+    if (pos[pos.length - 1] + tile < len) pos.push(len - tile);
+    return pos;
+  };
+  const xs = axis(w), ys = axis(h);
+  const tiles = [];
+  for (const y of ys) for (const x of xs) tiles.push({ x, y, w: Math.min(tile, w - x), h: Math.min(tile, h - y) });
+  return tiles;
+}
+async function detectJob(id, p) {
+  await loadYolo(id);
+  const srcW = p.width, srcH = p.height;
+  const rgba = new Uint8ClampedArray(p.image);
+  const threshold = p.threshold == null ? 0.5 : p.threshold;
+  const tiles = yoloTiles(srcW, srcH);
+  if (tiles.length > 1) log(id, 'YOLO tiled: ' + tiles.length + ' tiles (' + tiles[0].w + 'x' + tiles[0].h + ', 256px overlap) — fixed 640 model input, so big images are detected per tile');
+  let boxes = [];
+  for (let i = 0; i < tiles.length; i++) {
+    const t = tiles[i];
+    if (tiles.length > 1) progress(id, 'Running YOLO26 detection (tile ' + (i + 1) + '/' + tiles.length + ')', i, tiles.length);
+    else progress(id, 'Running YOLO26 detection', 0, 0);
+    const tileRGBA = (tiles.length === 1) ? rgba : cropRGBA(rgba, srcW, srcH, t.x, t.y, t.w, t.h);
+    const found = await yoloRunOnce(id, tileRGBA, t.w, t.h, threshold, i > 0);
+    for (const b of found) boxes.push({ x: b.x + t.x, y: b.y + t.y, w: b.w, h: b.h, score: b.score });
   }
   boxes.sort((a, b) => b.score - a.score);
   const kept = [];
@@ -416,7 +468,7 @@ async function detectJob(id, p) {
     })) continue;
     kept.push(b);
   }
-  log(id, 'YOLO found ' + kept.length + ' box(es) above ' + threshold);
+  log(id, 'YOLO found ' + kept.length + ' box(es) above ' + threshold + ' (' + boxes.length + ' raw across ' + tiles.length + ' tile(s))');
   return { boxes: kept };
 }
 
