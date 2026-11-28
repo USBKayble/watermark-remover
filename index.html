@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Watermark Remover — local, in-browser</title>
-<meta name="description" content="Remove generic watermarks from images entirely in your browser. No upload, no server — Moebius inpainting, YOLO26 detection, SAM2 masking.">
+<meta name="description" content="Remove generic watermarks from images entirely in your browser. No upload, no server — Moebius inpainting, YOLO26 detection, FastSAM masking.">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -98,11 +98,11 @@
       <fieldset class="segmented-field">
         <legend>Mask type</legend>
         <div class="segmented" id="mask-mode" role="group" aria-label="Mask type">
-          <button type="button" data-value="auto" aria-pressed="true" title="SAM2 solid body + edge refinement for text">Auto</button>
+          <button type="button" data-value="auto" aria-pressed="true" title="FastSAM segments the watermark itself; SAM2 + edge only if FastSAM matches nothing">Auto</button>
           <button type="button" data-value="sam" aria-pressed="false" title="SAM2 solid body only">SAM2 only</button>
           <button type="button" data-value="edge" aria-pressed="false" title="Edge / alpha refinement only, no SAM2">Edge only</button>
         </div>
-        <p class="hint">Auto: SAM2 finds the solid body inside each box; thin text also gets an edge refinement. No plain rectangle is ever used as the final mask.</p>
+        <p class="hint">Auto: FastSAM segments each watermark into instances and the mask is assembled from those, not clipped to the detection box. No plain rectangle is ever used as the final mask.</p>
       </fieldset>
       <ul id="boxes" class="box-list"></ul>
     </section>
@@ -155,6 +155,7 @@
       <h2 id="h-models">Models</h2>
       <ul id="model-status" class="chips">
         <li data-model="yolo"><span class="chip-name">YOLO26</span><span class="chip-state" data-state>not loaded</span><span class="chip-detail"></span></li>
+        <li data-model="fastsam"><span class="chip-name">FastSAM</span><span class="chip-state" data-state>not loaded</span><span class="chip-detail"></span></li>
         <li data-model="sam2"><span class="chip-name">SAM2 Tiny</span><span class="chip-state" data-state>not loaded</span><span class="chip-detail"></span></li>
         <li data-model="moebius"><span class="chip-name">Moebius</span><span class="chip-state" data-state>not loaded</span><span class="chip-detail"></span></li>
         <li data-model="lama"><span class="chip-name">Big-LaMa</span><span class="chip-state" data-state>not loaded</span><span class="chip-detail"></span></li>
@@ -177,6 +178,6 @@
 </footer>
 
 <!-- ?v= cache-bust: Pages caches app.js ~10 min; bump with worker version -->
-<script src="app.js?v=20261128a"></script>
+<script src="app.js?v=20261128b"></script>
 </body>
 </html>

@@ -1,7 +1,8 @@
 // Watermark Remover — dedicated Web Worker (classic worker, NOT a module worker).
-// ALL model work lives here: YOLO26 detection, SAM2 encode/segment, Moebius
-// DDIM + VAE, Big-LaMa, and the heavy mask math (dilate, edge refinement,
-// crop, paste-back feathering). The main thread keeps only file upload,
+// ALL model work lives here: YOLO26 detection, FastSAM segment-everything
+// masking (SAM2 + edge heuristic as fallback), Moebius DDIM + VAE,
+// Big-LaMa, and the heavy mask math (dilate, edge refinement, crop,
+// paste-back feathering). The main thread keeps only file upload,
 // canvas display, brush painting, the before/after slider and download, so
 // the page stays responsive while a job runs.
 //
@@ -43,13 +44,14 @@ const ORT_SCRIPT = ORT_CDN + 'ort.webgpu.min.js';
 const MOEBIUS_BASE = 'https://huggingface.co/simonw/Moebius-ONNX/resolve/main';
 const YOLO_URL = 'https://huggingface.co/ayan4m1/Watermark-Detection-YOLO26-ONNX/resolve/main/onnx/model.onnx';
 const SAM2_BASE = 'https://huggingface.co/SharpAI/sam2-hiera-tiny-onnx/resolve/main';
+const FASTSAM_URL = 'https://huggingface.co/anakhiu/fastsam-onnx/resolve/main/fastsam_s.onnx';
 const LAMA_URL = 'https://huggingface.co/othytenk/lama-int4-int8/resolve/main/lama_int4_int8_r4.onnx';
 const IMG = 512, LAT = 64;
 // Bump on every worker.js change, and bump the ?v= query in app.js to match.
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-28a';
+const WORKER_VERSION = '2026-11-28b';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -501,6 +503,131 @@ async function samSegmentBox(box, srcW, srcH) {
   }
   return maskPixelCount(result) > 20 ? result : null;
 }
+// ---------- FastSAM (segment-everything, per-instance masks) ----------
+// 2026-11-28: the YOLO box is not per-watermark and does not fully cover
+// the watermark (sample: box 663x431, diagonal text extends past it), and
+// SAM2 + the edge heuristic both work inside that box, so they inherit its
+// errors. The high-pass fix cut the mask from 190,875 px to 57,460 px but
+// live inspection still found the diagonal text patchy (SAMP and W only)
+// and solid edge bands on the rectangle/circle rims. FastSAM
+// (anakhiu/fastsam-onnx, FastSAM-s = YOLOv8s-seg, 11.8M params, ~47.6 MB,
+// Apache-2.0) segments the whole image into instances in one run — input
+// [1,3,1024,1024] float32 0..1, letterboxed top-left, pad 114/255;
+// output0 [1,37,21504] (rows 0-3 box xywh in 1024-space, row 4 score with
+// sigmoid already applied, rows 5-36 = 32 mask coefficients), output1
+// [1,32,256,256] prototypes. Instance mask = sigmoid(sum coeff_i *
+// proto_i), cropped to the instance box. Verified locally 2026-11-28 with
+// onnxruntime 1.32 on a replica of the sample image: 57 instances after
+// score>0.5 + NMS 0.5 — the blue circle as one instance, the diagonal text
+// as per-letter instances, the purple rectangle split into pieces. So the
+// mask is assembled per instance and is never clipped to the YOLO box.
+// Instance selection per YOLO box: a glyph is small relative to the box
+// (bbox w and h each <= 30% of the box's), a solid logo's bbox roughly
+// equals the box (IoU >= 0.5). A background shape inside the box fails
+// both — the circle is 45% of the box width with IoU 0.26, the rectangle
+// 57% with IoU 0.11 — so neither is selected. If no instance matches a
+// box, that box falls back to the SAM2 + stroke path.
+const FASTSAM_SIZE = 1024, FASTSAM_PROTO = 256, FASTSAM_COEFFS = 32;
+let fastsamSession = null;
+
+async function loadFastSam(id) {
+  if (fastsamSession) return;
+  ensureOrt();
+  modelStatus(id, 'fastsam', 'loading', '');
+  const bytes = await loadModelBytes(FASTSAM_URL, (l, t) => progress(id, 'Downloading FastSAM', l, t));
+  fastsamSession = await createSession(bytes, { executionProviders: providers() }, 'FastSAM', id);
+  modelStatus(id, 'fastsam', 'ready', '11.8M params, Apache-2.0 · ' + providers()[0]);
+}
+
+function boxIoU(a, b) { // a, b = {x, y, w, h} in the same space
+  const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
+  const iw = Math.max(0, x2 - x1), ih = Math.max(0, y2 - y1);
+  const inter = iw * ih;
+  return inter / Math.max(1e-6, a.w * a.h + b.w * b.h - inter);
+}
+
+async function fastSamInstances(id, rgba, srcW, srcH) {
+  await loadFastSam(id);
+  progress(id, 'Segmenting image with FastSAM', 0, 0);
+  const scale = FASTSAM_SIZE / Math.max(srcW, srcH);
+  const nw = Math.round(srcW * scale), nh = Math.round(srcH * scale);
+  const plane = FASTSAM_SIZE * FASTSAM_SIZE;
+  const input = new Float32Array(3 * plane);
+  input.fill(114 / 255);
+  // Letterbox top-left: [3,1024,1024], one plane per channel.
+  for (let y = 0; y < nh; y++) {
+    const sy = Math.min(srcH - 1, Math.floor(y / scale));
+    for (let x = 0; x < nw; x++) {
+      const sx = Math.min(srcW - 1, Math.floor(x / scale));
+      const s = (sy * srcW + sx) * 4, d = y * FASTSAM_SIZE + x;
+      input[d] = rgba[s] / 255;
+      input[plane + d] = rgba[s + 1] / 255;
+      input[2 * plane + d] = rgba[s + 2] / 255;
+    }
+    if ((y & 127) === 0) checkCancel();
+  }
+  const out = await fastsamSession.run({ images: new ort.Tensor('float32', input, [1, 3, FASTSAM_SIZE, FASTSAM_SIZE]) });
+  const pred = out.output0.data; // [37, 21504] row-major
+  const protos = out.output1.data; // [32, 256, 256]
+  const N = 21504;
+  const cand = [];
+  for (let i = 0; i < N; i++) if (pred[4 * N + i] > 0.5) cand.push(i);
+  cand.sort((a, b) => pred[4 * N + b] - pred[4 * N + a]);
+  const kept = [];
+  for (const i of cand) {
+    const cx = pred[i], cy = pred[N + i], w = pred[2 * N + i], h = pred[3 * N + i];
+    const box = { x: cx - w / 2, y: cy - h / 2, w, h }; // 1024-space
+    let dup = false;
+    for (const k of kept) if (boxIoU(box, k.box) > 0.5) { dup = true; break; }
+    if (dup) continue;
+    const coeff = new Float32Array(FASTSAM_COEFFS);
+    for (let c = 0; c < FASTSAM_COEFFS; c++) coeff[c] = pred[(5 + c) * N + i];
+    kept.push({ box, score: pred[4 * N + i], coeff });
+    if (kept.length >= 100) break;
+  }
+  log(id, 'FastSAM: ' + kept.length + ' instances (score>0.5, NMS 0.5)');
+  return { instances: kept, protos, scale };
+}
+
+// Assemble the mask for one YOLO box from the FastSAM instances that match
+// it (see selection rule above). Returns { mask, count, instances }.
+// The mask is computed only inside each instance's own box in prototype
+// space, so a per-letter instance costs ~12x12x32 multiply-adds, not a full
+// 256x256. One prototype pixel covers (4/scale) original pixels.
+function fastSamMaskForBox(fs, box, srcW, srcH) {
+  const out = new Uint8Array(srcW * srcH);
+  const S = FASTSAM_PROTO, step = FASTSAM_SIZE / S; // 4
+  const protoPlane = S * S;
+  const block = step / fs.scale; // original px per prototype px
+  let selected = 0;
+  for (const inst of fs.instances) {
+    const ib = { x: inst.box.x / fs.scale, y: inst.box.y / fs.scale, w: inst.box.w / fs.scale, h: inst.box.h / fs.scale };
+    const smallPiece = ib.w <= 0.30 * box.w && ib.h <= 0.30 * box.h;
+    const bigMatch = boxIoU(ib, box) >= 0.5;
+    if (!smallPiece && !bigMatch) continue;
+    selected++;
+    // Instance box in prototype space, clamped.
+    const px0 = Math.max(0, Math.floor(inst.box.x / step)), py0 = Math.max(0, Math.floor(inst.box.y / step));
+    const px1 = Math.min(S, Math.ceil((inst.box.x + inst.box.w) / step)), py1 = Math.min(S, Math.ceil((inst.box.y + inst.box.h) / step));
+    for (let my = py0; my < py1; my++) {
+      for (let mx = px0; mx < px1; mx++) {
+        let sum = 0;
+        const pi = my * S + mx;
+        for (let c = 0; c < FASTSAM_COEFFS; c++) sum += inst.coeff[c] * fs.protos[c * protoPlane + pi];
+        if (1 / (1 + Math.exp(-sum)) <= 0.5) continue;
+        const ox0 = Math.max(0, Math.floor(mx * block)), oy0 = Math.max(0, Math.floor(my * block));
+        const ox1 = Math.min(srcW, Math.ceil((mx + 1) * block)), oy1 = Math.min(srcH, Math.ceil((my + 1) * block));
+        for (let oy = oy0; oy < oy1; oy++) for (let ox = ox0; ox < ox1; ox++) out[oy * srcW + ox] = 1;
+      }
+      checkCancel();
+    }
+  }
+  if (!selected) return { mask: out, count: 0, instances: 0 };
+  dropSpecks(out, srcW, srcH, 12);
+  return { mask: out, count: maskPixelCount(out), instances: selected };
+}
+
 // Drop connected components smaller than minArea px (high-pass noise specks).
 function dropSpecks(mask, w, h, minArea) {
   const seen = new Uint8Array(w * h);
@@ -564,8 +691,23 @@ async function maskJob(id, p) {
   const mode = p.mode || 'auto';
   const boxes = (p.boxes || []).filter(b => b.active !== false);
   const mask = new Uint8Array(srcW * srcH);
-  let samReady = false;
-  if (mode !== 'edge' && boxes.length) {
+  // FastSAM is the mask source in Auto mode: one segment-everything run
+  // per image, instances matched per box. SAM2 is only loaded lazily, for
+  // boxes FastSAM matched nothing on (or if FastSAM itself failed).
+  let fs = null;
+  if (mode === 'auto' && boxes.length) {
+    try {
+      fs = await fastSamInstances(id, rgba, srcW, srcH);
+    } catch (e) {
+      modelStatus(id, 'fastsam', 'failed', e.message);
+      log(id, 'FastSAM failed, falling back to SAM2 + stroke: ' + e.message);
+      fs = null;
+    }
+  }
+  let samReady = false, samTried = false;
+  async function ensureSam() {
+    if (samTried) return samReady;
+    samTried = true;
     try {
       await loadSam2(id);
       progress(id, 'Encoding image with SAM2', 0, 0);
@@ -575,24 +717,36 @@ async function maskJob(id, p) {
       modelStatus(id, 'sam2', 'failed', e.message);
       log(id, 'SAM2 failed, falling back to edge refinement: ' + e.message);
     }
+    return samReady;
   }
   for (let bi = 0; bi < boxes.length; bi++) {
     checkCancel();
     const box = boxes[bi];
     progress(id, 'Masking box ' + (bi + 1) + '/' + boxes.length, bi, boxes.length);
-    let m = null;
-    if (samReady) {
-      try { m = await samSegmentBox(box, srcW, srcH); } catch (e) { log(id, 'SAM2 box failed: ' + e.message); }
-      if (m) log(id, 'SAM2 mask for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + maskPixelCount(m) + ' px');
+    let m = null, fromFastSam = false;
+    if (fs) {
+      const r = fastSamMaskForBox(fs, box, srcW, srcH);
+      if (r.count > 0) {
+        m = r.mask; fromFastSam = true;
+        log(id, 'FastSAM mask for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + r.count + ' px (' + r.instances + ' instances)');
+      }
+    }
+    if (!m && mode !== 'edge') {
+      if (await ensureSam()) {
+        try { m = await samSegmentBox(box, srcW, srcH); } catch (e) { log(id, 'SAM2 box failed: ' + e.message); }
+        if (m) log(id, 'SAM2 mask for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + maskPixelCount(m) + ' px');
+      }
     }
     if (!m) {
       m = edgeRefineMask(rgba, srcW, srcH, box);
       log(id, 'Stroke mask for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + maskPixelCount(m) + ' px (high-pass, not OCR)');
-    } else if (mode === 'auto') {
+    } else if (mode === 'auto' && !fromFastSam) {
       // Union is correct once the stroke mask is a real stroke mask: for
       // text SAM2 finds almost nothing and the strokes are the mask; for a
       // solid logo SAM2 is the mask and the strokes are its border. The old
       // median-background edge mask made the union 99% solid fill.
+      // NOT applied to FastSAM masks: the model mask is already the mask,
+      // unioning the stroke heuristic back in would re-add the edge bands.
       const e = edgeRefineMask(rgba, srcW, srcH, box);
       log(id, 'SAM2 ' + maskPixelCount(m) + ' px + stroke mask ' + maskPixelCount(e) + ' px for box (' + Math.round(box.x) + ',' + Math.round(box.y) + ')');
       for (let i = 0; i < m.length; i++) if (e[i]) m[i] = 1;
@@ -620,7 +774,9 @@ async function loadMoebius(id) {
   try { if (samEnc && samEnc.release) samEnc.release(); } catch (e) { /* ignore */ }
   try { if (samDec && samDec.release) samDec.release(); } catch (e) { /* ignore */ }
   samEnc = samDec = null; samEmbeddings = null;
-  log(id, 'Released YOLO26/SAM2 sessions to free the GPU for Moebius.');
+  try { if (fastsamSession && fastsamSession.release) fastsamSession.release(); } catch (e) { /* ignore */ }
+  fastsamSession = null;
+  log(id, 'Released YOLO26/SAM2/FastSAM sessions to free the GPU for Moebius.');
   ensureOrt();
   modelStatus(id, 'moebius', 'loading', '');
   const ep = providers();

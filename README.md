@@ -30,10 +30,14 @@ single-threaded WASM/CPU and will be much slower.
    just want to try the flow.
 2. **Auto-detect** — YOLO26 finds watermark boxes (threshold slider, default 0.50).
    Dismiss wrong boxes from the list (the mask is rebuilt in the worker).
-3. **Refine mask** — red overlay. SAM2 finds the solid body *inside* each box
-   (graphics/logos); text also gets an edge/alpha refinement inside the box.
-   Brush add/erase is the manual fallback. Masks are dilated 6 px and
-   feathered at paste-back.
+3. **Refine mask** — red overlay. FastSAM segments the whole image into
+   instances in one run and the mask is assembled from the instances that
+   match each YOLO box (small glyph-sized pieces, or an instance whose box
+   roughly equals the box for a solid logo) — never clipped to the box, so
+   a box that doesn't fully cover the watermark no longer limits the mask.
+   SAM2 + a high-pass stroke refinement are the fallback for boxes FastSAM
+   matches nothing on. Brush add/erase is the manual fallback. Masks are
+   dilated 3 px and feathered at paste-back.
 4. **Remove & download** — Moebius (default) or Big-LaMa (fast fallback). Work is
    done on a crop around the mask, at 512×512, and only masked pixels are
    pasted back. "Second pass" repeats with the same mask on the current result.
@@ -52,10 +56,10 @@ display, brush painting, the before/after slider and download.
 
 ```
 main thread (app.js)                  worker.js (classic worker)
-  upload / paste / drop                 importScripts(onnxruntime-web 1.20.1)
+  upload / paste / drop                 importScripts(onnxruntime-web 1.27.0)
   canvases: base / result /             YOLO26 (box, 640px)
-    mask overlay / boxes                SAM2 Tiny encode + segment
-  brush (small strokes only)            edge/alpha refinement (text)
+    mask overlay / boxes                FastSAM (instances, 1024px; SAM2 +
+  brush (small strokes only)              edge/alpha refinement as fallback)
   before/after divider + zoom           dilate, crop 512, paste-back feather
   download PNG                          Moebius DDIM + VAE  OR  Big-LaMa
        │  {id, type, payload}  ────────▶  (typed messages, transferables)
@@ -110,9 +114,34 @@ main thread (app.js)                  worker.js (classic worker)
   format. YOLO26 is NMS-free / end-to-end, up to 300 rows; near-duplicate
   boxes are deduplicated (IoU > 0.5, keep highest score).
 
-### 2. Masking — SAM2 Tiny for graphics, edge refinement for text
+### 2. Masking — FastSAM instances (since 2026-11-28), SAM2 + stroke as fallback
 
-- Model: `SharpAI/sam2-hiera-tiny-onnx`
+- **FastSAM (Auto mode, primary):** `anakhiu/fastsam-onnx`
+  - https://huggingface.co/anakhiu/fastsam-onnx
+  - FastSAM-s = YOLOv8s-seg, 11.8M params, ~47.6 MB, Apache-2.0.
+    Input `images` Float32 `[1,3,1024,1024]` 0..1, letterboxed top-left,
+    pad 114/255. Outputs `output0` `[1,37,21504]` (rows 0-3 box xywh in
+    1024-space, row 4 score with sigmoid already applied, rows 5-36 = 32
+    mask coefficients) and `output1` `[1,32,256,256]` prototypes.
+    Instance mask = sigmoid(sum coeff_i * proto_i), cropped to the
+    instance box, mapped back through the letterbox scale.
+  - Selection per YOLO box: a glyph-sized instance (bbox w and h each
+    <= 30% of the box's) or an instance whose bbox roughly equals the box
+    (IoU >= 0.5, solid logo). Background shapes inside the box fail both:
+    on a replica of the sample the circle is 45% of the box width with
+    IoU 0.26, the rectangle 57% with IoU 0.11. The mask is assembled
+    per instance and is **never clipped to the YOLO box** — the box only
+    picks instances, it does not bound them. Verified locally 2026-11-28
+    (onnxruntime 1.32, replica sample): 57 instances after score>0.5 +
+    NMS 0.5; circle as one instance, diagonal text as per-letter
+    instances. Masks are computed only inside each instance's own box in
+    prototype space, so per-letter assembly is cheap.
+  - If FastSAM matches no instance for a box, that box falls back to
+    SAM2 + stroke below; if FastSAM fails to load/run, the whole job
+    falls back. A FastSAM mask is never unioned with the stroke mask —
+    the model mask is already the mask, and unioning the heuristic back
+    in would re-add the edge bands.
+- **SAM2 Tiny (fallback):** `SharpAI/sam2-hiera-tiny-onnx`
   - https://huggingface.co/SharpAI/sam2-hiera-tiny-onnx
   - SAM 2.0, 38.9M params, Apache 2.0. Files: `encoder.onnx`,
     `encoder.with_runtime_opt.ort` (WebGPU-optimised), `decoder.onnx`,
@@ -150,7 +179,13 @@ main thread (app.js)                  worker.js (classic worker)
   while SAM2 itself found only 1,168 px. The high-pass version flags
   only stroke edges and shape boundaries (flat interiors match their own
   local blur), dilates 3 px to fill the stroke, drops specks < 12 px, and
-  the final mask dilate is 3 px (was 6).
+  the final mask dilate is 3 px (was 6). **Live re-test 2026-11-28
+  (worker 2026-11-28a): 57,460 px (7.3%)** — the solid fills are gone,
+  but the diagonal text is still only patchy (SAMP and W covered, LE and
+  ATERMARK missed) and solid edge bands remain on the rectangle's
+  top/left edges and the circle's rim. That is what motivated the
+  FastSAM replacement above: the box itself was the problem, and no
+  in-box heuristic can fix a box that doesn't cover the watermark.
 - SAM2 struggles on very faint semi-transparent logos (no solid edge to
   find). For those, the mask is the union of SAM + stroke mask,
   dilated 3 px — deliberately inpainting a little too much rather than
@@ -287,8 +322,8 @@ their logic now lives in `worker.js`.
   will be downscaled to 512 for the fill and upscaled back for paste —
   some softness is expected there. Tiled / full-image watermarks are
   out of scope for v1.
-- **First load is ~1.27 GB (Moebius) + ~150 MB (SAM2 encoder) + 15 MB
-  (YOLO).** Cache Storage persists across visits, but browsers may evict
+- **First load is ~1.27 GB (Moebius) + ~150 MB (SAM2 encoder) + 47.6 MB
+  (FastSAM) + 15 MB (YOLO).** Cache Storage persists across visits, but browsers may evict
   it under storage pressure. LaMa fallback is 37 MB.
 - **SAM2 struggles on very faint semi-transparent logos** (no solid
   edge). Dilate + union with edge refinement mitigates, does not solve.
@@ -317,15 +352,16 @@ their logic now lives in `worker.js`.
   smoke-tested in Node (see above). **No browser test was possible on
   this VM — no headless browser is installed.**
 
-## Next steps (not done — fine-tuning is explicitly out of scope for v1)
+## Next steps
 
 1. Test on a real watermarked image (own / licensed) in a WebGPU
-   browser; confirm YOLO box placement, SAM mask quality, Moebius fill,
+   browser; confirm YOLO box placement, FastSAM mask quality, Moebius fill,
    Cancel mid-run, and the WASM fallback.
 2. Add PP-OCR / glyph masking for text, replacing the edge heuristic.
-3. Fine-tune YOLO26-seg (direct mask, no SAM) or the SegFormer
-   `watermark-segmentation` model on synthetic watermark pairs once the
-   framework is proven — only then, as Kaleb said.
+3. **In progress (2026-11-28): Kaleb is training a custom watermark
+   segmentation model on synthetic watermark pairs** — a direct
+   per-watermark mask, replacing FastSAM once it is ready. FastSAM is the
+   interim model-mask source; the fine-tuned model is the long-term one.
 4. Optional: quantize Moebius UNet to fp16 (halves the 907 MB download;
    the simonw notes warn fp16 can reduce quality in the lambda layers
    and is unstable for this VAE — validate before use).
