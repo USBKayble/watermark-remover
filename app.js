@@ -74,7 +74,7 @@ function ensureWorker() {
     // ?v= cache-bust: GitHub Pages caches worker.js ~10 min and a hard
     // reload did not reliably fetch the new copy on 2026-11-27. Bump this
     // with WORKER_VERSION in worker.js on every worker change.
-    worker = new Worker('worker.js?v=20261128f');
+    worker = new Worker('worker.js?v=20261128h');
   } catch (e) {
     throw new Error('Web Worker could not start (' + e.message + '). Serve the site over http(s) — file:// will not work.');
   }

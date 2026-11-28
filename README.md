@@ -38,7 +38,7 @@ single-threaded WASM/CPU and will be much slower.
    SAM2 + a high-pass stroke refinement are the fallback for boxes FastSAM
    matches nothing on. Brush add/erase is the manual fallback. Masks are
    dilated 3 px and feathered at paste-back.
-4. **Remove & download** — Moebius (default) or Big-LaMa (fast fallback). Work is
+4. **Remove & download** — Big-LaMa (default) or Moebius (optional, desktop recommended). Work is
    done on a crop around the mask, at 512×512, and only masked pixels are
    pasted back. "Second pass" repeats with the same mask on the current result.
    The Moebius seed is random every run unless you type one (blank = new
@@ -147,7 +147,15 @@ main thread (app.js)                  worker.js (classic worker)
     the caption masked in the 2026-11-28e live test (title clean, caption
     still masked). An opaque mark always has SOME fully-opaque interior
     pixels, so its upper quartile is ~1.0; a semi-transparent mark has
-    none. Solid logos are exempt from the opacity test. The mask is assembled per instance and is **never
+    none. The sample is the maximum implied alpha over each 4px
+    prototype block, not the centre pixel: a block crossed by an opaque
+    stroke always contains an interior pixel, so the block maximum reads
+    ~1.0, while a semi-transparent mark's maximum stays at its own alpha
+    (measured 2026-11-28 on the exact sample image, per-block max, 75th
+    percentile: caption/title 1.00, watermark 0.57, p90 0.65). The centre
+    sample still left 6 caption letters masked in the 2026-11-28f live
+    test, so the block maximum is the 2026-11-28g fix, re-test running.
+    Solid logos are exempt from the opacity test. The mask is assembled per instance and is **never
     clipped to the YOLO box** — the box only picks instances, it does
     not bound them. Verified locally 2026-11-28 (onnxruntime 1.32,
     replica sample): 57 instances after score>0.5 + NMS 0.5; circle as
@@ -218,7 +226,7 @@ main thread (app.js)                  worker.js (classic worker)
 
 ### 3. Inpainting — Moebius (WORKS — live-tested 2026-11-27, fixed same day)
 
-**Live test, 2026-11-27, Chrome on Windows, sample image:** after the fixes below, Moebius completed end-to-end: **"Done in 206.1s with moebius"**, result shown, download enabled (Simon Willison's own demo took 179.4s on the same machine). It is the default engine again.
+**Live test, 2026-11-27, Chrome on Windows, sample image:** after the fixes below, Moebius completed end-to-end: **"Done in 206.1s with moebius"**, result shown, download enabled (Simon Willison's own demo took 179.4s on the same machine). It was the default engine until 2026-11-28, when it was demoted to optional: LaMa works well for inpainting and Moebius crashed the page on Kaleb's phone (out of memory from the ~1.27 GB weights), so Big-LaMa is now the default and Moebius is desktop-only in practice.
 
 What was wrong, in order:
 1. **ORT 1.20.1 + resident detection models:** UNet session creation threw a bare numeric code that changed every run (1844276208, 1876515704, 2806145384, 551303824, 3705454848). Fixed by upgrading onnxruntime-web to 1.27.0 (Simon's demo version) and releasing the YOLO26/SAM2 sessions before loading Moebius (commit 0a7b7d58).
@@ -266,7 +274,7 @@ What was wrong, in order:
   reconstructs structure. Working on a crop (not the whole image) and
   pasting back only masked pixels is what fixes the blur.
 
-### 4. Inpainting fallback — Big-LaMa (quantized)
+### 4. Inpainting — Big-LaMa (quantized, default since 2026-11-28)
 
 - Model: `othytenk/lama-int4-int8`
   - https://huggingface.co/othytenk/lama-int4-int8
@@ -279,10 +287,12 @@ What was wrong, in order:
   - Inputs: `image` float32 `[1,3,512,512]` RGB 0..1, `mask` float32
     `[1,1,512,512]` (1 = remove). Output 0..255. Only masked pixels
     are taken from the model output.
-  - Use this if Moebius fails to load, is too heavy for the machine, or
-    for a fast first pass. LaMa is still the best pure-background
-    inpainting option at low VRAM, but it blurs on large/complex masks —
-    that is exactly the failure Moebius is meant to fix.
+  - Use this by default. Moebius is the optional quality engine for
+    desktop: it is too heavy for phones (crashed the page on Kaleb's
+    mobile, out of memory from the ~1.27 GB weights). LaMa is still the
+    best pure-background inpainting option at low VRAM, but it blurs on
+    large/complex masks — that is exactly the failure Moebius is meant
+    to fix.
 
 ## Files
 

@@ -130,8 +130,8 @@
       <fieldset class="segmented-field">
         <legend>Inpainting engine</legend>
         <div class="segmented" id="engine" role="group" aria-label="Inpainting engine">
-          <button type="button" data-value="moebius" aria-pressed="true" title="Best quality, ~1.27 GB first download — live-tested, completes in ~206s on WebGPU">Moebius</button>
-          <button type="button" data-value="lama" aria-pressed="false" title="Fast fallback, ~37 MB — first run ~80s (WebGPU fails, auto-retries on WASM), ~36s after">Big-LaMa</button>
+          <button type="button" data-value="moebius" aria-pressed="false" title="Best quality, ~1.27 GB first download — can crash mobile browsers (out of memory); desktop recommended">Moebius</button>
+          <button type="button" data-value="lama" aria-pressed="true" title="Default. Fast, ~37 MB — first run ~80s (WebGPU fails, auto-retries on WASM), ~36s after">Big-LaMa</button>
         </div>
       </fieldset>
       <details class="advanced">
@@ -181,6 +181,6 @@
 </footer>
 
 <!-- ?v= cache-bust: Pages caches app.js ~10 min; bump with worker version -->
-<script src="app.js?v=20261128f"></script>
+<script src="app.js?v=20261128h"></script>
 </body>
 </html>

@@ -51,7 +51,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-28f';
+const WORKER_VERSION = '2026-11-28h';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -646,18 +646,35 @@ function fastSamMaskForBox(fs, box, srcW, srcH, lumBlur) {
         if (1 / (1 + Math.exp(-sum)) <= 0.5) continue;
         cells.push(mx, my);
         if (!bigMatch && lumBlur) {
-          // Sample the centre pixel of this prototype block: implied
-          // opacity of the mark at that point, against the local
-          // background (radius-25 blur). A visible watermark is a
-          // blend toward the background; opaque image text is not.
-          const cx = Math.min(srcW - 1, Math.floor((mx + 0.5) * block));
-          const cy = Math.min(srcH - 1, Math.floor((my + 0.5) * block));
-          const i = cy * srcW + cx;
-          const d = lumBlur.lum[i] - lumBlur.blur[i];
-          if (Math.abs(d) >= 25) {
-            const denom = d > 0 ? (255 - lumBlur.blur[i]) : lumBlur.blur[i];
-            if (denom >= 30) alphas.push(Math.abs(d) / denom);
+          // Implied opacity of the mark in this prototype block, against
+          // the local background (radius-25 blur): take the MAXIMUM over
+          // the block's pixels, not the centre pixel. A visible
+          // watermark is a blend toward the background; opaque image
+          // text is not. The centre pixel of a 4px block is often an
+          // anti-aliased edge pixel of a thin stroke, which reads as a
+          // low implied alpha — that kept 6 caption letters masked in
+          // the 2026-11-28f live test even with the 75th percentile.
+          // An opaque stroke crossing a block always leaves at least
+          // one near-opaque interior pixel in it, so the block maximum
+          // reads ~1.0; a semi-transparent mark's maximum stays at its
+          // own alpha. Measured 2026-11-28 on the exact sample image,
+          // per-block max, 75th percentile: caption/title 1.00,
+          // watermark 0.57 (p90 0.65).
+          const bx0 = Math.max(0, Math.floor(mx * block)), by0 = Math.max(0, Math.floor(my * block));
+          const bx1 = Math.min(srcW, Math.ceil((mx + 1) * block)), by1 = Math.min(srcH, Math.ceil((my + 1) * block));
+          let best = -1;
+          for (let py = by0; py < by1; py++) {
+            for (let px = bx0; px < bx1; px++) {
+              const i = py * srcW + px;
+              const d = lumBlur.lum[i] - lumBlur.blur[i];
+              if (Math.abs(d) < 25) continue;
+              const denom = d > 0 ? (255 - lumBlur.blur[i]) : lumBlur.blur[i];
+              if (denom < 30) continue;
+              const a = Math.abs(d) / denom;
+              if (a > best) best = a;
+            }
           }
+          if (best >= 0) alphas.push(best);
         }
       }
       checkCancel();
@@ -665,18 +682,19 @@ function fastSamMaskForBox(fs, box, srcW, srcH, lumBlur) {
     if (!cells.length) continue;
     if (!bigMatch && alphas.length >= 5) {
       // Opacity test (measured 2026-11-28 on the exact sample image,
-      // radius-25 blur, near-white interiors): diagonal watermark
-      // (drawn at alpha 0.45) median 0.38, p90 0.62; opaque title and
-      // caption median 1.00. The statistic is the 75th percentile, not
-      // the median: a thin 28px caption stroke is mostly edge pixels at
-      // 4px/prototype resolution, and edge pixels read as a low implied
-      // alpha, which dragged the median under 0.75 and kept the caption
-      // masked (live test 2026-11-28e: title clean, caption still
-      // masked). An opaque mark always has SOME fully-opaque interior
-      // pixels, so its upper quartile is ~1.0; a semi-transparent mark
-      // has none, so its upper quartile stays low. A solid logo is
-      // exempt (bigMatch) — logos are often opaque, and SAM2 is the
-      // fallback if one is wrongly dropped. No samples (mark matches
+      // radius-25 blur, per-block maximum, 75th percentile): diagonal
+      // watermark (drawn at alpha 0.45) 0.57, p90 0.65; opaque title
+      // and caption 1.00. The statistic is the 75th percentile of the
+      // per-block maxima, not the median of centre samples: a thin
+      // 28px caption stroke is mostly edge pixels at 4px/prototype
+      // resolution, and edge pixels read as a low implied alpha, which
+      // kept the caption masked under the median (2026-11-28e: title
+      // clean, caption still masked) and under the 75th percentile of
+      // centre samples (2026-11-28f: 6 caption letters still masked).
+      // An opaque mark always has SOME fully-opaque interior pixels,
+      // so its upper quartile is ~1.0; a semi-transparent mark has
+      // none. A solid logo is exempt (bigMatch) — logos are often
+      // opaque, and SAM2 is the fallback if one is wrongly dropped. No samples (mark matches
       // the background) means keep: never drop on missing evidence.
       alphas.sort((a, b) => a - b);
       const p75 = alphas[Math.floor(0.75 * (alphas.length - 1))];
@@ -1017,7 +1035,7 @@ async function removeJob(id, p) {
   const srcW = p.width, srcH = p.height;
   const rgba = new Uint8ClampedArray(p.image);
   const mask = new Uint8Array(p.mask);
-  const engine = p.engine || 'moebius';
+  const engine = p.engine || 'lama';
   const bbox = maskBBox(mask, srcW, srcH);
   if (!bbox) throw new Error('Mask is empty — run Auto-detect or brush a mask first.');
   const pad = Math.max(32, Math.round(0.25 * Math.max(bbox.w, bbox.h)));
