@@ -74,7 +74,7 @@ function ensureWorker() {
     // ?v= cache-bust: GitHub Pages caches worker.js ~10 min and a hard
     // reload did not reliably fetch the new copy on 2026-11-27. Bump this
     // with WORKER_VERSION in worker.js on every worker change.
-    worker = new Worker('worker.js?v=20261128j');
+    worker = new Worker('worker.js?v=20261128k');
   } catch (e) {
     throw new Error('Web Worker could not start (' + e.message + '). Serve the site over http(s) — file:// will not work.');
   }
@@ -180,9 +180,12 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && jobRunni
 
 // ---------- state ----------
 let srcData = null, srcW = 0, srcH = 0, srcName = '';
-// Working copy for detection/masking, capped at 2048px on the longest
-// edge (see setImage). Display, brush, remove and download stay full
-// resolution; only detect + mask run on this copy.
+// Working copy for detection/masking. It used to be capped at 2048px
+// on the longest edge; Kaleb asked for the cap to be removed Nov 28,
+// so it is now the full-resolution image (workW/srcW, workH/srcH).
+// The mapping code in detect/rebuildMask stays as-is and is a no-op
+// at scale 1. Display, brush, remove and download were already full
+// resolution.
 let workData = null, workW = 0, workH = 0;
 let resultData = null;
 let mask = null; // Uint8Array, 1 = remove, original resolution
@@ -283,21 +286,17 @@ function setImage(data, w, h, name, info) {
   resultData = null; mask = new Uint8Array(w * h); boxes = [];
   drawImageData(baseCanvas, srcData, w, h);
   drawImageData(resultCanvas, srcData, w, h);
-  // Working copy for detection/masking, capped at 2048px on the longest
-  // edge. The mask job builds several full-size Float32 planes
-  // (luminance + radius-25 blur + edge refinement) and a 48MP phone
-  // photo is ~195MB per plane — that is what killed the tab on mobile
-  // during Auto-detect, on large images only. At 2048px every plane is
-  // under ~17MB. Display, brush, remove and download stay full
-  // resolution; the mask is upscaled back to full resolution after the
-  // mask job. Detection downsamples to 640/1024 and inpainting crops
-  // to 512 anyway, so 2048 loses nothing the pipeline can use.
-  const WORK_MAX = 2048;
-  const ws = Math.max(1, Math.max(w, h) / WORK_MAX);
-  workW = Math.max(1, Math.round(w / ws)); workH = Math.max(1, Math.round(h / ws));
-  const wc = document.createElement('canvas'); wc.width = workW; wc.height = workH;
-  wc.getContext('2d').drawImage(baseCanvas, 0, 0, workW, workH);
-  workData = new Uint8ClampedArray(wc.getContext('2d').getImageData(0, 0, workW, workH).data);
+  // No working-copy cap (removed Nov 28 at Kaleb's request): detection
+  // and masking run at full resolution. An earlier 2048 cap was added
+  // on the theory that full-res Float32 mask planes killed the tab on
+  // mobile; the 894x1280 crashing image disproved that — the crash was
+  // the SAM2 fallback load, not memory. Tradeoff, stated plainly: the
+  // mask job still builds several full-res Float32 planes, so a ~48MP
+  // photo needs ~1GB transiently in the worker and may crash a phone
+  // tab; a typical 12MP phone photo is ~240MB and fine. Display,
+  // brush, remove and download were already full resolution.
+  workW = w; workH = h;
+  workData = srcData;
   renderMaskOverlay(); renderBoxesOverlay();
   $('viewer-empty').style.display = 'none';
   $('image-info').textContent = info;

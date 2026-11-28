@@ -51,7 +51,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-28j';
+const WORKER_VERSION = '2026-11-28k';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -420,10 +420,17 @@ function cropRGBA(rgba, srcW, srcH, x, y, w, h) {
 // each tile is letterboxed to 640 on its own, so a small watermark in
 // a big image is seen at ~2x the relative size it would get from one
 // 640 run over the whole frame. Local test Nov 28 on the real comic
-// (2x upscale): whole-frame score 0.68, tiled score 0.79; tight crop
-// 0.80 vs 0.67 at native size. Tiles are 1280px with 256px overlap;
-// the tile grows so the grid never exceeds 3x3 (9 runs). Images
-// <=1280 on the long side run exactly as before (one tile).
+// (2x upscale, full-res tiles): whole-frame score 0.68, tiled 0.79;
+// tight crop 0.80 vs 0.67 at native size. Caveat: the browser detects
+// on the <=2048 working copy, so the tiled gain there is smaller —
+// on the 2x comic the live tiled box scored 0.56 vs 0.68 whole-frame.
+// Tiles are 1280px with 256px overlap; the tile grows so the grid
+// never exceeds 3x3 (9 runs). Images <=1280 on the long side run
+// exactly as before (one tile). The whole-frame run is ALWAYS kept
+// alongside the tiles (detectJob): tiles-only regressed large
+// watermarks in live testing — a diagonal spanning the frame gets cut
+// into fragments, some below threshold, and the 4096 sample lost its
+// left half (mask 543k px vs 765k px single-run).
 function yoloTiles(w, h) {
   const OVERLAP = 256;
   let tile = 1280;
@@ -447,14 +454,25 @@ async function detectJob(id, p) {
   const rgba = new Uint8ClampedArray(p.image);
   const threshold = p.threshold == null ? 0.5 : p.threshold;
   const tiles = yoloTiles(srcW, srcH);
-  if (tiles.length > 1) log(id, 'YOLO tiled: ' + tiles.length + ' tiles (' + tiles[0].w + 'x' + tiles[0].h + ', 256px overlap) — fixed 640 model input, so big images are detected per tile');
+  // Hybrid (2026-11-28, after the 28j live test): tiles-only REGRESSED
+  // large watermarks — a diagonal spanning the whole frame gets cut
+  // into fragments, some scoring below threshold, so the 4096 sample
+  // lost its left half (mask 543k px vs 765k px single-run). So the
+  // whole-frame run always happens first (it sees big watermarks whole),
+  // and the tiles are added on top for small watermarks in big images.
+  // Boxes from every run merge with one global IoU 0.5 NMS below.
+  const runs = [{ x: 0, y: 0, w: srcW, h: srcH }];
+  if (tiles.length > 1) {
+    log(id, 'YOLO tiled: ' + tiles.length + ' tiles (' + tiles[0].w + 'x' + tiles[0].h + ', 256px overlap) + whole frame — fixed 640 model input, so big images are detected per tile and whole');
+    for (const t of tiles) runs.push(t);
+  }
   let boxes = [];
-  for (let i = 0; i < tiles.length; i++) {
-    const t = tiles[i];
-    if (tiles.length > 1) progress(id, 'Running YOLO26 detection (tile ' + (i + 1) + '/' + tiles.length + ')', i, tiles.length);
+  for (let i = 0; i < runs.length; i++) {
+    const t = runs[i];
+    if (runs.length > 1) progress(id, 'Running YOLO26 detection (run ' + (i + 1) + '/' + runs.length + (i === 0 ? ', whole frame' : ', tile ' + i + '/' + tiles.length) + ')', i, runs.length);
     else progress(id, 'Running YOLO26 detection', 0, 0);
-    const tileRGBA = (tiles.length === 1) ? rgba : cropRGBA(rgba, srcW, srcH, t.x, t.y, t.w, t.h);
-    const found = await yoloRunOnce(id, tileRGBA, t.w, t.h, threshold, i > 0);
+    const runRGBA = (i === 0 && runs.length > 1) || runs.length === 1 ? rgba : cropRGBA(rgba, srcW, srcH, t.x, t.y, t.w, t.h);
+    const found = await yoloRunOnce(id, runRGBA, t.w, t.h, threshold, i > 0);
     for (const b of found) boxes.push({ x: b.x + t.x, y: b.y + t.y, w: b.w, h: b.h, score: b.score });
   }
   boxes.sort((a, b) => b.score - a.score);
@@ -468,7 +486,7 @@ async function detectJob(id, p) {
     })) continue;
     kept.push(b);
   }
-  log(id, 'YOLO found ' + kept.length + ' box(es) above ' + threshold + ' (' + boxes.length + ' raw across ' + tiles.length + ' tile(s))');
+  log(id, 'YOLO found ' + kept.length + ' box(es) above ' + threshold + ' (' + boxes.length + ' raw across ' + runs.length + ' run(s))');
   return { boxes: kept };
 }
 

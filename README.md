@@ -112,9 +112,22 @@ main thread (app.js)                  worker.js (classic worker)
   raised. Instead, images with a side over 1280px are detected per tile:
   1280px tiles with 256px overlap (tile grows so the grid stays ≤3×3),
   boxes merged with a global IoU 0.5 NMS. Verified locally Nov 28 on the
-  real comic (2x upscale): whole-frame score 0.68, tiled 0.79; tight
-  640 crop 0.80 vs 0.67 at native size. Images ≤1280 run as one tile,
-  unchanged.
+  real comic (2x upscale, full-res tiles): whole-frame score 0.68, tiled
+  0.79; tight 640 crop 0.80 vs 0.67 at native size. Images ≤1280 run as
+  one tile, unchanged.
+- **Hybrid whole-frame + tiles (2026-11-28, worker 2026-11-28k):** tiles-only
+  regressed large watermarks in live testing — a diagonal spanning the
+  frame gets cut into fragments, some scoring below threshold, so the
+  4096 sample lost its left half (mask 543k px vs 765k px single-run).
+  The whole-frame run now always happens first, with tiles added on top;
+  all boxes merge with one global NMS. Note: detection used to run on a
+  ≤2048 working copy, which shrank the tiled gain (on the 2x comic the
+  live tiled box scored 0.56 vs 0.68 whole-frame). The 2048 cap was
+  removed Nov 28 at Kaleb's request — detection and masking now run at
+  full resolution, so the local full-res numbers apply again. Tradeoff:
+  the mask job builds several full-res Float32 planes, so a ~48MP photo
+  needs ~1GB transiently in the worker; typical 12MP phone photos are
+  ~240MB and fine.
 - **LIVE FIX 2026-11-27:** the ONNX model actually returns `[1,300,6]`,
   not the card's `[1,300,5]`. The 6th column is the class id. The worker
   accepts 5- or 6-column rows in `[1,N,C]`, `[1,C,N]` or `[N,C]` layout,
