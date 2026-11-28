@@ -49,7 +49,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-27f';
+const WORKER_VERSION = '2026-11-28a';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -501,29 +501,62 @@ async function samSegmentBox(box, srcW, srcH) {
   }
   return maskPixelCount(result) > 20 ? result : null;
 }
-// Text heuristic (NOT OCR): pixels inside a box differing strongly in
-// luminance/saturation from the box's border-ring background.
+// Drop connected components smaller than minArea px (high-pass noise specks).
+function dropSpecks(mask, w, h, minArea) {
+  const seen = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h);
+  for (let start = 0; start < w * h; start++) {
+    if (!mask[start] || seen[start]) continue;
+    let sp = 0, area = 0;
+    stack[sp++] = start; seen[start] = 1;
+    const comp = [];
+    while (sp > 0) {
+      const p = stack[--sp];
+      comp.push(p); area++;
+      const px = p % w, py = (p / w) | 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const qx = px + dx, qy = py + dy;
+        if (qx < 0 || qy < 0 || qx >= w || qy >= h) continue;
+        const q = qy * w + qx;
+        if (mask[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; }
+      }
+    }
+    if (area < minArea) for (const p of comp) mask[p] = 0;
+  }
+  return mask;
+}
+// Text/stroke mask (NOT OCR): high-pass vs a LOCAL blur, not vs a global
+// background colour. The old version compared every pixel to the median
+// luminance of the box's border ring, so on a gradient background whole
+// areas differed by >28 and were flagged solid, and any saturated shape
+// (blue circle, purple rectangle) was flagged solid too. Live test
+// 2026-11-28 on the sample image: 190,875 px (24.3% of the image, 67% of
+// the box) — a solid orange polygon over plain gradient, a solid red
+// rectangle over the purple rectangle, a solid cap over the blue circle —
+// while SAM2 itself found only 1,168 px. A flat interior differs little
+// from its own local blur, so only stroke edges and shape boundaries are
+// flagged; a 3px dilation then fills the stroke itself.
 function edgeRefineMask(rgba, srcW, srcH, box) {
   const x0 = Math.max(0, Math.floor(box.x)), y0 = Math.max(0, Math.floor(box.y));
   const x1 = Math.min(srcW, Math.ceil(box.x + box.w)), y1 = Math.min(srcH, Math.ceil(box.y + box.h));
-  const ring = [];
-  for (let y = y0 - 6; y < y1 + 6; y++) for (let x = x0 - 6; x < x1 + 6; x++) {
-    if (x < 0 || y < 0 || x >= srcW || y >= srcH) continue;
-    if (x >= x0 && x < x1 && y >= y0 && y < y1) continue;
-    const i = (y * srcW + x) * 4;
-    ring.push(0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]);
-  }
-  ring.sort((a, b) => a - b);
-  const bgLum = ring.length ? ring[Math.floor(ring.length / 2)] : 128;
-  const out = new Uint8Array(srcW * srcH);
-  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
-    const i = (y * srcW + x) * 4, r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+  const n = srcW * srcH;
+  const lum = new Float32Array(n), sat = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+    lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
     const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-    const sat = mx ? (mx - mn) / mx : 0;
-    if (Math.abs(lum - bgLum) > 28 || sat > 0.35) out[y * srcW + x] = 1;
+    sat[i] = mx ? (mx - mn) / mx : 0;
   }
-  return out;
+  const blurLum = blurFloat(lum, srcW, srcH, 9);
+  const blurSat = blurFloat(sat, srcW, srcH, 9);
+  const out = new Uint8Array(n);
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const i = y * srcW + x;
+    if (Math.abs(lum[i] - blurLum[i]) > 28 || Math.abs(sat[i] - blurSat[i]) > 0.30) out[i] = 1;
+  }
+  dilateMask(out, srcW, srcH, 3);
+  return dropSpecks(out, srcW, srcH, 12);
 }
 async function maskJob(id, p) {
   const srcW = p.width, srcH = p.height;
@@ -554,15 +587,20 @@ async function maskJob(id, p) {
     }
     if (!m) {
       m = edgeRefineMask(rgba, srcW, srcH, box);
-      log(id, 'Edge refinement for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + maskPixelCount(m) + ' px (heuristic, not OCR)');
+      log(id, 'Stroke mask for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + maskPixelCount(m) + ' px (high-pass, not OCR)');
     } else if (mode === 'auto') {
+      // Union is correct once the stroke mask is a real stroke mask: for
+      // text SAM2 finds almost nothing and the strokes are the mask; for a
+      // solid logo SAM2 is the mask and the strokes are its border. The old
+      // median-background edge mask made the union 99% solid fill.
       const e = edgeRefineMask(rgba, srcW, srcH, box);
+      log(id, 'SAM2 ' + maskPixelCount(m) + ' px + stroke mask ' + maskPixelCount(e) + ' px for box (' + Math.round(box.x) + ',' + Math.round(box.y) + ')');
       for (let i = 0; i < m.length; i++) if (e[i]) m[i] = 1;
     }
     for (let i = 0; i < mask.length; i++) if (m[i]) mask[i] = 1;
   }
   progress(id, 'Dilating mask', 0, 0);
-  dilateMask(mask, srcW, srcH, 6);
+  dilateMask(mask, srcW, srcH, 3);
   const count = maskPixelCount(mask);
   log(id, 'Total mask: ' + count + ' px (' + (100 * count / mask.length).toFixed(1) + '% of image)');
   return { mask: mask.buffer, width: srcW, height: srcH, count };

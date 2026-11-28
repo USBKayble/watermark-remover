@@ -134,15 +134,26 @@ main thread (app.js)                  worker.js (classic worker)
   the edge/alpha refinement below.
 - Text / faint marks: there is **no PP-OCR model bundled** in v1 — an OCR
   ONNX build was judged too heavy to add untested. Instead, the worker
-  refines inside the box by marking pixels that differ strongly in
-  luminance/saturation from the box's border-ring background. This is a
+  builds a stroke mask by high-pass: pixels whose luminance/saturation
+  differ strongly from a radius-9 local blur of themselves. This is a
   **heuristic, not OCR**, and the UI says so. It catches thin strokes
   SAM may miss; it can also catch background texture, which is why the
   user can brush-erase it. A real PP-OCR / glyph-mask stage is the
   obvious next step after the framework is proven.
+- **2026-11-28 fix — the old edge mask was a solid fill:** the first
+  version compared every pixel to the *median* luminance of the box's
+  border ring. On a gradient background whole areas differed by >28 and
+  were flagged solid, and saturated shapes were flagged solid too. Live
+  test on the sample image: 190,875 px (24.3% of the image, 67% of the
+  box) — a solid orange polygon over plain gradient, a solid red
+  rectangle over the purple rectangle, a solid cap over the blue circle —
+  while SAM2 itself found only 1,168 px. The high-pass version flags
+  only stroke edges and shape boundaries (flat interiors match their own
+  local blur), dilates 3 px to fill the stroke, drops specks < 12 px, and
+  the final mask dilate is 3 px (was 6).
 - SAM2 struggles on very faint semi-transparent logos (no solid edge to
-  find). For those, the mask is the union of SAM + edge refinement,
-  dilated 6 px — deliberately inpainting a little too much rather than
+  find). For those, the mask is the union of SAM + stroke mask,
+  dilated 3 px — deliberately inpainting a little too much rather than
   leaving a faint logo edge, which is what ClearPix left behind.
 - No plain rectangle is ever used as the final mask.
 
