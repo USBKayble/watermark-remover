@@ -51,7 +51,7 @@ const IMG = 512, LAT = 64;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-28d';
+const WORKER_VERSION = '2026-11-28e';
 const SCALING_FACTOR = 0.13025; // Moebius VAE, NOT SD's 0.18215
 const NOISE_OFFSET = 0.0357;
 const HALF_IDS = 10;
@@ -527,10 +527,14 @@ async function samSegmentBox(box, srcW, srcH) {
 // both — the circle is 45% of the box width with IoU 0.26, the rectangle
 // 57% with IoU 0.11 — so neither is selected. The instance must also
 // touch the box (expanded 5% per side, so glyphs straddling its edge
-// still count): size alone selected everything small anywhere in the
-// image, and live test 2026-11-28b matched 64 of 65 instances including
-// the sample's own caption text far outside the box. If no instance
-// matches a box, that box falls back to the SAM2 + stroke path.
+// still count). That was still not enough: the sample's box genuinely
+// contains the title and caption, so glyph-sized instances also pass an
+// opacity test — median implied alpha of the instance's pixels against
+// a radius-25 local blur must be < 0.75 (watermark = blend toward the
+// background, opaque text = 1.0; measured on the exact sample image
+// 2026-11-28: watermark median 0.38, title/caption median 1.00). Solid
+// logos are exempt from the opacity test. If no instance matches a box,
+// that box falls back to the SAM2 + stroke path.
 const FASTSAM_SIZE = 1024, FASTSAM_PROTO = 256, FASTSAM_COEFFS = 32;
 let fastsamSession = null;
 
@@ -599,12 +603,16 @@ async function fastSamInstances(id, rgba, srcW, srcH) {
 // The mask is computed only inside each instance's own box in prototype
 // space, so a per-letter instance costs ~12x12x32 multiply-adds, not a full
 // 256x256. One prototype pixel covers (4/scale) original pixels.
-function fastSamMaskForBox(fs, box, srcW, srcH) {
+// Assemble the mask for one YOLO box from the FastSAM instances that match
+// it (see selection rule above). Returns { mask, count, instances,
+// droppedOpaque }. lumBlur ({ lum, blur }) is the image luminance and its
+// radius-25 blur, for the opacity test below (null = skip the test).
+function fastSamMaskForBox(fs, box, srcW, srcH, lumBlur) {
   const out = new Uint8Array(srcW * srcH);
   const S = FASTSAM_PROTO, step = FASTSAM_SIZE / S; // 4
   const protoPlane = S * S;
   const block = step / fs.scale; // original px per prototype px
-  let selected = 0;
+  let selected = 0, droppedOpaque = 0;
   for (const inst of fs.instances) {
     const ib = { x: inst.box.x / fs.scale, y: inst.box.y / fs.scale, w: inst.box.w / fs.scale, h: inst.box.h / fs.scale };
     const smallPiece = ib.w <= 0.30 * box.w && ib.h <= 0.30 * box.h;
@@ -616,31 +624,67 @@ function fastSamMaskForBox(fs, box, srcW, srcH) {
     // sample's own caption text far outside the box. Expand the box 5%
     // per side so glyphs straddling its edge still count (the box
     // under-covers the watermark by design), but a fully outside
-    // instance is rejected.
+    // instance is rejected. That was not enough on the sample: the box
+    // (144,133,666x436) genuinely contains the title and caption, so
+    // the opacity test below does the remaining work.
     const ex = { x: box.x - 0.05 * box.w, y: box.y - 0.05 * box.h, w: box.w * 1.1, h: box.h * 1.1 };
     const ox = Math.min(ib.x + ib.w, ex.x + ex.w) - Math.max(ib.x, ex.x);
     const oy = Math.min(ib.y + ib.h, ex.y + ex.h) - Math.max(ib.y, ex.y);
     if (ox <= 0 || oy <= 0) continue;
-    selected++;
-    // Instance box in prototype space, clamped.
+    // Instance box in prototype space, clamped. Collect the passing
+    // prototype cells first, so the opacity test can reject the whole
+    // instance before any of its pixels are written.
     const px0 = Math.max(0, Math.floor(inst.box.x / step)), py0 = Math.max(0, Math.floor(inst.box.y / step));
     const px1 = Math.min(S, Math.ceil((inst.box.x + inst.box.w) / step)), py1 = Math.min(S, Math.ceil((inst.box.y + inst.box.h) / step));
+    const cells = [];
+    const alphas = [];
     for (let my = py0; my < py1; my++) {
       for (let mx = px0; mx < px1; mx++) {
         let sum = 0;
         const pi = my * S + mx;
         for (let c = 0; c < FASTSAM_COEFFS; c++) sum += inst.coeff[c] * fs.protos[c * protoPlane + pi];
         if (1 / (1 + Math.exp(-sum)) <= 0.5) continue;
-        const ox0 = Math.max(0, Math.floor(mx * block)), oy0 = Math.max(0, Math.floor(my * block));
-        const ox1 = Math.min(srcW, Math.ceil((mx + 1) * block)), oy1 = Math.min(srcH, Math.ceil((my + 1) * block));
-        for (let oy = oy0; oy < oy1; oy++) for (let ox = ox0; ox < ox1; ox++) out[oy * srcW + ox] = 1;
+        cells.push(mx, my);
+        if (!bigMatch && lumBlur) {
+          // Sample the centre pixel of this prototype block: implied
+          // opacity of the mark at that point, against the local
+          // background (radius-25 blur). A visible watermark is a
+          // blend toward the background; opaque image text is not.
+          const cx = Math.min(srcW - 1, Math.floor((mx + 0.5) * block));
+          const cy = Math.min(srcH - 1, Math.floor((my + 0.5) * block));
+          const i = cy * srcW + cx;
+          const d = lumBlur.lum[i] - lumBlur.blur[i];
+          if (Math.abs(d) >= 15) {
+            const denom = d > 0 ? (255 - lumBlur.blur[i]) : lumBlur.blur[i];
+            if (denom >= 30) alphas.push(Math.abs(d) / denom);
+          }
+        }
       }
       checkCancel();
     }
+    if (!cells.length) continue;
+    if (!bigMatch && alphas.length >= 8) {
+      // Opacity test (measured 2026-11-28 on the exact sample image,
+      // radius-25 blur, near-white interiors): diagonal watermark
+      // (drawn at alpha 0.45) median 0.38, p90 0.62; opaque title and
+      // caption median 1.00. Threshold 0.75 on the median. A solid logo
+      // is exempt (bigMatch) — logos are often opaque, and SAM2 is the
+      // fallback if one is wrongly dropped. No samples (mark matches
+      // the background) means keep: never drop on missing evidence.
+      alphas.sort((a, b) => a - b);
+      if (alphas[alphas.length >> 1] >= 0.75) { droppedOpaque++; continue; }
+    }
+    selected++;
+    for (let k = 0; k < cells.length; k += 2) {
+      const mx = cells[k], my = cells[k + 1];
+      const ox0 = Math.max(0, Math.floor(mx * block)), oy0 = Math.max(0, Math.floor(my * block));
+      const ox1 = Math.min(srcW, Math.ceil((mx + 1) * block)), oy1 = Math.min(srcH, Math.ceil((my + 1) * block));
+      for (let oy = oy0; oy < oy1; oy++) for (let ox = ox0; ox < ox1; ox++) out[oy * srcW + ox] = 1;
+    }
   }
-  if (!selected) return { mask: out, count: 0, instances: 0 };
+  if (!selected) return { mask: out, count: 0, instances: 0, droppedOpaque };
   dropSpecks(out, srcW, srcH, 12);
-  return { mask: out, count: maskPixelCount(out), instances: selected };
+  return { mask: out, count: maskPixelCount(out), instances: selected, droppedOpaque };
 }
 
 // Drop connected components smaller than minArea px (high-pass noise specks).
@@ -720,6 +764,15 @@ async function maskJob(id, p) {
     }
   }
   let samReady = false, samTried = false;
+  // Luminance + radius-25 blur, once per image, for the FastSAM opacity
+  // test (watermark = blend toward background, opaque text = not).
+  let lumBlur = null;
+  if (fs) {
+    const n = srcW * srcH;
+    const lum = new Float32Array(n);
+    for (let i = 0; i < n; i++) lum[i] = 0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2];
+    lumBlur = { lum, blur: blurFloat(lum, srcW, srcH, 25) };
+  }
   async function ensureSam() {
     if (samTried) return samReady;
     samTried = true;
@@ -740,10 +793,10 @@ async function maskJob(id, p) {
     progress(id, 'Masking box ' + (bi + 1) + '/' + boxes.length, bi, boxes.length);
     let m = null, fromFastSam = false;
     if (fs) {
-      const r = fastSamMaskForBox(fs, box, srcW, srcH);
+      const r = fastSamMaskForBox(fs, box, srcW, srcH, lumBlur);
       if (r.count > 0) {
         m = r.mask; fromFastSam = true;
-        log(id, 'FastSAM mask for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + r.count + ' px (' + r.instances + ' instances)');
+        log(id, 'FastSAM mask for box (' + Math.round(box.x) + ',' + Math.round(box.y) + '): ' + r.count + ' px (' + r.instances + ' instances' + (r.droppedOpaque ? ', ' + r.droppedOpaque + ' dropped as opaque' : '') + ')');
       }
     }
     if (!m && mode !== 'edge') {

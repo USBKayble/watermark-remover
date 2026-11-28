@@ -133,10 +133,15 @@ main thread (app.js)                  worker.js (classic worker)
     on a replica of the sample the circle is 45% of the box width with
     IoU 0.26, the rectangle 57% with IoU 0.11. The instance must also
     touch the box (expanded 5% per side, so glyphs straddling its edge
-    still count): size alone selected everything small anywhere in the
-    image — the first live test matched 64 of 65 instances, including
-    the sample's own caption text far outside the box (fixed in worker
-    2026-11-28c). The mask is assembled per instance and is **never
+    still count) — but that alone was not enough: live test 2026-11-28d
+    matched 63 of 65 instances and the sample's title and caption were
+    still masked, because the box genuinely contains them. So glyph-sized
+    instances also pass an opacity test: the median implied alpha of the
+    instance's pixels against a radius-25 local blur must be < 0.75
+    (watermark = blend toward the background, opaque text = 1.0;
+    measured on the exact sample image 2026-11-28: watermark median
+    0.38, title/caption median 1.00). Solid logos are exempt from the
+    opacity test. The mask is assembled per instance and is **never
     clipped to the YOLO box** — the box only picks instances, it does
     not bound them. Verified locally 2026-11-28 (onnxruntime 1.32,
     replica sample): 57 instances after score>0.5 + NMS 0.5; circle as
