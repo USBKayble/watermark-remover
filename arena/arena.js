@@ -751,7 +751,7 @@ function addImage(name, rgba, w, h) {
   const img = {
     id: 'img' + (state.images.length + 1), name, kind, w, h, rgba,
     yoloBoxes: null, yoloMs: null, gt: null, lumBlur: null,
-    wmBoxIdx: 0, mustnotBoxIdx: -1,
+    wmBoxIdx: 0, mustnotBoxIdx: -1, mustnotPicked: false,
   };
   state.images.push(img);
   renderImageList();
@@ -1720,13 +1720,18 @@ async function runBench() {
     for (const img of state.images) {
       setStatus('Detecting ' + img.name + ' (YOLO26, once — boxes reused by all models)…');
       await detectImage(img, threshold);
-      // Default GT box picks for comic kinds: watermark = top box,
-      // must-not = the box whose score is closest to 0.82 and is not the
-      // watermark box (the confirmed speech-bubble false positive).
-      if ((img.kind === 'comic' || img.kind === 'comic-2x') && img.yoloBoxes.length > 1) {
+      // Default GT box pick for comic kinds, ONLY when the operator has
+      // not picked a must-not box themselves: must-not = the box whose
+      // score is closest to 0.82 and is not the watermark box (the
+      // confirmed speech-bubble false positive). The watermark box is
+      // img.wmBoxIdx, NOT index 0 — on comic-2x the watermark is Box 2
+      // (index 1) and the bubble is Box 1 (index 0), so skipping index 0
+      // would pick the watermark box itself. An explicit operator pick
+      // (including "(none)") is never overwritten here.
+      if ((img.kind === 'comic' || img.kind === 'comic-2x') && img.yoloBoxes.length > 1 && !img.mustnotPicked) {
         let best = -1, bestD = Infinity;
         img.yoloBoxes.forEach((b, i) => {
-          if (i === 0) return;
+          if (i === img.wmBoxIdx) return;
           const d = Math.abs(b.score - 0.82);
           if (d < bestD) { bestD = d; best = i; }
         });
@@ -1963,7 +1968,7 @@ function renderImageList() {
         };
         li.appendChild(mkSelect('Watermark box (GT proxy region):', img.wmBoxIdx, (v) => { img.wmBoxIdx = v; }));
         li.appendChild(document.createTextNode(' '));
-        li.appendChild(mkSelect('Must-not box ("coins on blood?" bubble):', img.mustnotBoxIdx, (v) => { img.mustnotBoxIdx = v; }));
+        li.appendChild(mkSelect('Must-not box ("coins on blood?" bubble):', img.mustnotBoxIdx, (v) => { img.mustnotBoxIdx = v; img.mustnotPicked = true; }));
       }
     }
     el.appendChild(li);

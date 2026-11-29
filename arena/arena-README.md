@@ -329,6 +329,16 @@ encodes of the big encoders (XL1 814 MB, SAM2 Large 910 MB, SAM ViT-B
    change the dropdown to the right box before benching. (The GT is
    re-built from the picks at bench time; changing a pick after a run
    requires re-running that image's models.)
+   **Nov 29 fix:** the bench-start auto-default used to overwrite ANY
+   operator pick unconditionally, and it skipped index 0 instead of the
+   watermark box — on comic-2x that picked Box 2 (the watermark itself)
+   as must-not every time, so three bench attempts all recorded
+   mustnotBoxIdx=1 and invalid comic-2x leakage. Fixed in arena.js:
+   the default now runs only when the operator has not picked a must-not
+   box (`mustnotPicked` flag), and it excludes `img.wmBoxIdx`, not
+   index 0. An explicit pick — including "(none)" — is never overwritten.
+   Verify with a mid-bench export after the first model:
+   mustnotBoxIdx must be 0 for comic-2x before letting a run continue.
 5. **Run bench** with all 22 models checked (default), opacity mode
    "Both". Suggested order is the rank order and is already the run order:
    MobileSAM, EfficientSAM-Ti, YOLO11n-seg, FastSAM-s, EdgeSAM-3x,
