@@ -5,8 +5,8 @@
 // download, so the page stays responsive while a job runs. If the worker
 // fails to start (e.g. file://), the UI says so instead of freezing.
 //
-// Pipeline: upload -> worker 'detect' (YOLO26) -> worker 'mask' (SAM2 +
-// edge refinement, dilate) -> worker 'remove' (Moebius / LaMa on a 512 crop,
+// Pipeline: upload -> worker 'detect' (YOLO26) -> worker 'mask' (FastSAM +
+// edge refinement, dilate) -> worker 'remove' (Big-LaMa on a 512 crop,
 // paste back only masked pixels) -> download PNG at original resolution.
 
 'use strict';
@@ -74,7 +74,7 @@ function ensureWorker() {
     // ?v= cache-bust: GitHub Pages caches worker.js ~10 min and a hard
     // reload did not reliably fetch the new copy on 2026-11-27. Bump this
     // with WORKER_VERSION in worker.js on every worker change.
-    worker = new Worker('worker.js?v=20261128k');
+    worker = new Worker('worker.js?v=20261129a');
   } catch (e) {
     throw new Error('Web Worker could not start (' + e.message + '). Serve the site over http(s) — file:// will not work.');
   }
@@ -290,7 +290,7 @@ function setImage(data, w, h, name, info) {
   // and masking run at full resolution. An earlier 2048 cap was added
   // on the theory that full-res Float32 mask planes killed the tab on
   // mobile; the 894x1280 crashing image disproved that — the crash was
-  // the SAM2 fallback load, not memory. Tradeoff, stated plainly: the
+  // a heavy fallback-model load, not memory. Tradeoff, stated plainly: the
   // mask job still builds several full-res Float32 planes, so a ~48MP
   // photo needs ~1GB transiently in the worker and may crash a phone
   // tab; a typical 12MP phone photo is ~240MB and fine. Display,
@@ -373,11 +373,8 @@ function bindSegmented(id, onChange) {
 }
 const getMaskMode = bindSegmented('mask-mode', () => {});
 const getBrushMode = bindSegmented('brush-mode', () => {});
-const getEngine = bindSegmented('engine', () => {});
 $('threshold').addEventListener('input', (e) => { $('threshold-v').textContent = (+e.target.value).toFixed(2); });
 $('brush-size').addEventListener('input', (e) => { $('brush-size-v').textContent = e.target.value + ' px'; });
-$('steps').addEventListener('input', (e) => { $('steps-v').textContent = e.target.value; });
-$('cfg').addEventListener('input', (e) => { $('cfg-v').textContent = (+e.target.value).toFixed(1); });
 
 // ---------- boxes list ----------
 function renderBoxes() {
@@ -504,14 +501,11 @@ async function rebuildMask() {
   try {
     // Mask on the working copy, boxes mapped down to work coordinates;
     // the returned mask is upscaled to full resolution for brush/remove.
-    // allowSam2 is false on touch devices: SAM2 is ~289MB and its lazy
-    // load killed the tab on iOS (Nov 28, 894x1280 image, FastSAM matched
-    // nothing). Auto then falls back to the stroke mask instead.
     const sx = srcW / workW, sy = srcH / workH;
     const payload = imagePayload(workData, workW, workH);
     const workBoxes = active.map(b => Object.assign({}, b, { x: b.x / sx, y: b.y / sy, w: b.w / sx, h: b.h / sy }));
     const res = await runJob('mask',
-      { image: payload.buffer, width: workW, height: workH, boxes: workBoxes, mode: getMaskMode(), allowSam2: !window.matchMedia('(pointer: coarse)').matches },
+      { image: payload.buffer, width: workW, height: workH, boxes: workBoxes, mode: getMaskMode() },
       [payload.buffer], { stage: 'Building mask' });
     const up = upscaleMask(new Uint8Array(res.mask), workW, workH, srcW, srcH);
     mask = up.mask;
@@ -557,24 +551,13 @@ $('detect').addEventListener('click', async () => {
 });
 
 // ---------- remove (worker) ----------
-// Moebius seed: blank = a fresh random seed every run (2026-11-28 — the
-// field used to default to 42, so every Remove produced the same noise).
-// A typed seed is used as-is, so a good result is reproducible: the seed
-// actually used is written back into the field and shown in the status.
-function randomSeed() {
-  const a = new Uint32Array(1);
-  crypto.getRandomValues(a);
-  return a[0];
-}
+// Big-LaMa is deterministic — no extra controls.
 async function runRemove() {
   if (!mask) { toast('Load an image first.', 'error'); return; }
   let count = 0;
   for (let i = 0; i < mask.length; i++) count += mask[i];
   if (!count) { toast('Mask is empty — run Auto-detect or brush a mask first.', 'error'); setStatus('Mask is empty — run Auto-detect or brush a mask first.'); return; }
-  const engine = getEngine();
   const base = resultData || srcData;
-  const seed = $('seed').value === '' ? randomSeed() : (+$('seed').value >>> 0);
-  $('seed').value = seed; // show the seed actually used
   const t0 = performance.now();
   const doRemove = async () => {
     try {
@@ -583,8 +566,7 @@ async function runRemove() {
       const res = await runJob('remove',
         {
           image: payload.buffer, width: srcW, height: srcH,
-          mask: maskCopy.buffer, engine,
-          steps: +$('steps').value, guidance: +$('cfg').value, seed,
+          mask: maskCopy.buffer,
         },
         [payload.buffer, maskCopy.buffer], { stage: 'Removing watermark' });
       resultData = new Uint8ClampedArray(res.image);
@@ -592,14 +574,14 @@ async function runRemove() {
       sliderPos = 50; $('slider').value = 50; updateDivider();
       $('download').disabled = false; $('remove-again').disabled = false;
       const secs = ((performance.now() - t0) / 1000).toFixed(1);
-      timingEl.textContent = 'Last remove: ' + secs + 's (' + engine + ')';
+      timingEl.textContent = 'Last remove: ' + secs + 's (Big-LaMa)';
       setStep(4);
-      setStatus('Done in ' + secs + 's with ' + engine + (engine === 'moebius' ? ' (seed ' + seed + ')' : '') + '. Drag the divider to compare. Download is at original resolution.');
+      setStatus('Done in ' + secs + 's with Big-LaMa. Drag the divider to compare. Download is at original resolution.');
       toast('Watermark removed in ' + secs + 's.', 'success');
     } catch (e) {
       if (e.cancelled) { setStatus('Remove cancelled.'); return; }
-      setModel(engine, 'failed', e.message);
-      setStatus('Inpainting failed (' + engine + '): ' + e.message + '. Try the other engine, or check the log.');
+      setModel('lama', 'failed', e.message);
+      setStatus('Inpainting failed (Big-LaMa): ' + e.message + '. Check the log.');
       toast('Inpainting failed: ' + e.message, 'error', doRemove);
     }
   };
@@ -607,7 +589,6 @@ async function runRemove() {
 }
 $('remove').addEventListener('click', runRemove);
 $('remove-again').addEventListener('click', runRemove);
-$('seed-random').addEventListener('click', () => { $('seed').value = randomSeed(); });
 $('download').addEventListener('click', () => {
   if (!resultData) return;
   resultCanvas.toBlob((blob) => {

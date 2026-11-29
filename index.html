@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Watermark Remover — local, in-browser</title>
-<meta name="description" content="Remove generic watermarks from images entirely in your browser. No upload, no server — Moebius inpainting, YOLO26 detection, FastSAM masking.">
-<link rel="stylesheet" href="styles.css?v=20261128i">
+<meta name="description" content="Remove generic watermarks from images entirely in your browser. No upload, no server — Big-LaMa inpainting, YOLO26 detection, FastSAM masking.">
+<link rel="stylesheet" href="styles.css?v=20261129a">
 </head>
 <body>
 <header class="topbar">
@@ -98,11 +98,10 @@
       <fieldset class="segmented-field">
         <legend>Mask type</legend>
         <div class="segmented" id="mask-mode" role="group" aria-label="Mask type">
-          <button type="button" data-value="auto" aria-pressed="true" title="FastSAM segments the watermark itself; SAM2 + edge only if FastSAM matches nothing">Auto</button>
-          <button type="button" data-value="sam" aria-pressed="false" title="SAM2 solid body only">SAM2 only</button>
-          <button type="button" data-value="edge" aria-pressed="false" title="Edge / alpha refinement only, no SAM2">Edge only</button>
+          <button type="button" data-value="auto" aria-pressed="true" title="FastSAM segments the watermark itself; stroke refinement only if FastSAM matches nothing">Auto</button>
+          <button type="button" data-value="edge" aria-pressed="false" title="Edge / alpha refinement only">Edge only</button>
         </div>
-        <p class="hint">Auto: FastSAM segments each watermark into instances and the mask is assembled from those, not clipped to the detection box. No plain rectangle is ever used as the final mask. On phones the SAM2 fallback is skipped (too heavy) and edge refinement is used instead.</p>
+        <p class="hint">Auto: FastSAM segments each watermark into instances and the mask is assembled from those, not clipped to the detection box. No plain rectangle is ever used as the final mask. If FastSAM matches nothing for a box, the high-pass stroke mask is used instead.</p>
       </fieldset>
       <ul id="boxes" class="box-list"></ul>
     </section>
@@ -127,25 +126,6 @@
 
     <section class="card" aria-labelledby="h-remove">
       <h2 id="h-remove">4 · Remove &amp; download</h2>
-      <fieldset class="segmented-field">
-        <legend>Inpainting engine</legend>
-        <div class="segmented" id="engine" role="group" aria-label="Inpainting engine">
-          <button type="button" data-value="moebius" aria-pressed="false" title="Best quality, ~1.27 GB first download — can crash mobile browsers (out of memory); desktop recommended">Moebius</button>
-          <button type="button" data-value="lama" aria-pressed="true" title="Default. Fast, ~37 MB — first run ~80s (WebGPU fails, auto-retries on WASM), ~36s after">Big-LaMa</button>
-        </div>
-      </fieldset>
-      <details class="advanced">
-        <summary>Advanced settings</summary>
-        <label class="field-label" for="steps">Diffusion steps <output id="steps-v">20</output></label>
-        <input id="steps" type="range" min="10" max="30" step="1" value="20">
-        <label class="field-label" for="cfg">Guidance (CFG) <output id="cfg-v">2.5</output></label>
-        <input id="cfg" type="range" min="1" max="5" step="0.5" value="2.5">
-        <label class="field-label" for="seed">Seed <output id="seed-v">random each run</output></label>
-        <div class="seed-row">
-          <input id="seed" type="number" min="0" placeholder="Random">
-          <button id="seed-random" type="button" title="Pick a random seed">Random</button>
-        </div>
-      </details>
       <button id="remove" type="button" class="btn-primary btn-cta" disabled>Remove watermark</button>
       <div class="btn-row">
         <button id="remove-again" type="button" disabled>Second pass</button>
@@ -159,11 +139,9 @@
       <ul id="model-status" class="chips">
         <li data-model="yolo"><span class="chip-name">YOLO26</span><span class="chip-state" data-state>not loaded</span><span class="chip-detail"></span></li>
         <li data-model="fastsam"><span class="chip-name">FastSAM</span><span class="chip-state" data-state>not loaded</span><span class="chip-detail"></span></li>
-        <li data-model="sam2"><span class="chip-name">SAM2 Tiny</span><span class="chip-state" data-state>not loaded</span><span class="chip-detail"></span></li>
-        <li data-model="moebius"><span class="chip-name">Moebius</span><span class="chip-state" data-state>not loaded</span><span class="chip-detail"></span></li>
         <li data-model="lama"><span class="chip-name">Big-LaMa</span><span class="chip-state" data-state>not loaded</span><span class="chip-detail"></span></li>
       </ul>
-      <p class="hint">Models download once from Hugging Face and are cached in this browser. Moebius is ~1.27 GB on first use; Big-LaMa is ~37 MB. WebGPU is strongly recommended — without it, everything runs on single-threaded WASM and is much slower.</p>
+      <p class="hint">Models download once from Hugging Face and are cached in this browser. Big-LaMa is ~37 MB, FastSAM ~47.6 MB, YOLO26 ~15 MB. WebGPU is strongly recommended — without it, everything runs on single-threaded WASM and is much slower.</p>
       <p class="hint">Only use on images you own or have permission to edit. Removing a watermark does not change the copyright status of the underlying content.</p>
       <details class="log-details">
         <summary>Details / log</summary>
@@ -181,6 +159,6 @@
 </footer>
 
 <!-- ?v= cache-bust: Pages caches app.js ~10 min; bump with worker version -->
-<script src="app.js?v=20261128i"></script>
+<script src="app.js?v=20261129a"></script>
 </body>
 </html>
