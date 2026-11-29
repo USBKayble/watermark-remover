@@ -1,35 +1,61 @@
-# Masking Model Arena — bench harness (Phase 2)
+# Masking Model Arena — bench harness (Phase 3 — larger models)
 
 Standalone bench harness for the watermark-remover masking models. It lives
 under `watermark-remover/arena/` and is **not** part of the main tool's UI.
 Main tool files (`index.html`, `app.js`, `worker.js`, `styles.css`,
 `README.md`) are untouched by this harness.
 
-**No bench results exist yet.** This harness was built and syntax-checked
-only; the live bench run needs a real browser and has not been done. Do not
-quote coverage/leakage numbers until that run happens and its JSON is
-exported.
+**Phase 2 bench ran live 2026-11-29** (WASM, no GPU in the test browser):
+FastSAM-s won — mean coverage 34.3%, leakage 2.5%, mean mask 176,866 px;
+MobileSAM second (32.9% / 1.1% / 843,828 px — blob masks); YOLO11n-seg 0%
+everywhere; EfficientSAM-Ti and EdgeSAM-3x both failed. Results JSON in
+`results-2026-11-29.json`. **Phase 3 (22 models, larger, desktop bench)
+has not run yet.** Do not quote Phase 3 coverage/leakage numbers until
+that run happens and its JSON is exported. Phase 3 changes: the ~50 MB
+phone-tab size cap is LIFTED (Kaleb dropped iOS support priority 2026-11-29;
+desktop bench is the primary gate; mobile compatibility is a per-model
+note, not a gate).
 
 ## Files
 
 - `arena.html` — harness page (loads onnxruntime-web 1.27.0 from the same
   jsDelivr CDN pin as the main tool, then `arena.js`).
-- `arena.js` — the harness: YOLO26 detection (ported recipe), all five
+- `arena.js` — the harness: YOLO26 detection (ported recipe), all 22
   registry models, the in-app opacity test, scoring, custom-model slot,
-  results table + JSON export. ~1,700 lines.
+  results table + JSON export. ~2,100 lines.
 - `arena.css` — standalone styles (deliberately separate from `styles.css`).
 - `arena-README.md` — this file: run brief, ground-truth definitions and
   limits, URL-reachability record, registry corrections.
 
-## Models benched (ranked shortlist, research 2026-11-29)
+## Models benched (ranked shortlist, research 2026-11-29; Phase 3 expansion)
 
 | # | Model | Weights | Licence | Notes |
 |---|---|---|---|---|
 | 1 | MobileSAM | 44.7 MB | Apache-2.0 / MIT export | True box prompt |
-| 2 | EfficientSAM-Ti | 41.4 MB | Apache-2.0 | True box prompt; decoder I/O was **unverified** in the research — the harness inspects it live (see below) |
-| 3 | YOLO11n-seg | **11.8 MB** (corrected — see below) | AGPL-3.0 | Auto, same post-processing family as FastSAM |
-| 4 | FastSAM-s | 47.6 MB | Apache-2.0 / AGPL provenance | **Incumbent baseline, must-beat** |
-| 5 | EdgeSAM-3x | 38.0 MB | **NTU S-Lab 1.0 NON-COMMERCIAL** | **BENCH-ONLY — do not ship.** Labelled bench-only in the UI, the table, the ranking and the JSON export wherever it appears. |
+| 2 | EfficientSAM-Ti | 41.4 MB | Apache-2.0 | True box prompt; decoder failed every encoding in the Nov 29 bench (I/O verified — see below) |
+| 3 | YOLO11n-seg | **11.8 MB** (corrected — see below) | AGPL-3.0 | Auto, same post-processing family as FastSAM; scored 0% in the Nov 29 bench |
+| 4 | FastSAM-s | 47.6 MB | Apache-2.0 / AGPL provenance | **Incumbent baseline, must-beat — won the Nov 29 bench (34.3% / 2.5%)** |
+| 5 | EdgeSAM-3x | 38.0 MB | **NTU S-Lab 1.0 NON-COMMERCIAL** | **BENCH-ONLY — do not ship.** Load-failed in the Nov 29 bench (Cast op) |
+| 6 | EfficientViT-SAM-L0 | 139.6 MB | Apache-2.0 | True box prompt; 512 frame; published GT-box mIoU 78.5, beats SAM ViT-H (77.4) |
+| 7 | FastSAM-x | 289.0 MB | Apache-2.0 / AGPL provenance | Auto; direct incumbent upgrade; single-file export (do NOT use the haotruong external-data stub) |
+| 8 | EfficientSAM-S | 106.1 MB | Apache-2.0 | True box prompt; decoder is Ti's architecture — likely fails the same way; benched early to settle the family |
+| 9 | RepViT-SAM | 109.3 MB | Apache-2.0 | True box prompt; community ONNX export |
+| 10 | EfficientViT-SAM-XL1 | 814.0 MB | Apache-2.0 | True box prompt; accuracy ceiling (mIoU 79.9); desktop only |
+| 11 | EfficientViT-SAM-XL0 | 468.2 MB | Apache-2.0 | True box prompt; desktop only |
+| 12 | EfficientViT-SAM-L2 | 245.9 MB | Apache-2.0 | True box prompt; 512 frame; gray-zone mobile |
+| 13 | EfficientViT-SAM-L1 | 191.1 MB | Apache-2.0 | True box prompt; 512 frame |
+| 14 | YOLO11m-seg | 89.9 MB | AGPL-3.0 | Auto |
+| 15 | YOLO11l-seg | 110.9 MB | AGPL-3.0 | Auto; third-party (mobilint) export — verify I/O at bench time |
+| 16 | YOLO11s-seg | 40.7 MB | AGPL-3.0 | Auto |
+| 17 | YOLOv8m-seg | 109.4 MB | AGPL-3.0 | Auto |
+| 18 | SAM2 Tiny | 154.9 MB | Apache-2.0 | **BENCH-ONLY — do not ship.** Dropped from the tool for crashing the phone tab; measures what the tool gives up |
+| 19 | SAM2 Small | 183.3 MB | Apache-2.0 | **BENCH-ONLY — do not ship.** Same reason as Tiny |
+| 20 | SAM2 Base+ | 360.4 MB | Apache-2.0 | **BENCH-ONLY — do not ship.** Same reason as Tiny |
+| 21 | SAM2 Large | 910.0 MB | Apache-2.0 | **BENCH-ONLY — do not ship.** Same reason as Tiny; desktop only |
+| 22 | SAM ViT-B | 375.9 MB | Apache-2.0 | Original SAM reference; transformers.js export, prompt naming unverified |
+
+Full per-model research (published accuracy, I/O gaps, rejected models) is
+in `~/workspace/masking-arena-research-expansion.md`.
 
 ## URL reachability — verified 2026-11-29 (curl -L, all HTTP 200)
 
@@ -53,6 +79,32 @@ documented fallback (local ultralytics export from `yolo11n-seg.pt`) was not
 needed; it stays recorded in the registry in `arena.js` in case the path
 moves later.
 
+## URL reachability — Phase 3 expansion, verified 2026-11-29 (curl -L, all HTTP 200)
+
+Same method as Phase 2 (Hugging Face `resolve` URLs, follow redirects to
+the CDN). Per-model totals; the full per-file log is in
+`~/workspace/masking-arena-research-expansion.md` (§ URL verification log).
+
+| Model | Status | Total bytes returned | Registry said |
+|---|---|---|---|
+| EfficientViT-SAM-L0 | 200 | 139,583,279 | 139.6 MB ✓ |
+| FastSAM-x | 200 | 289,011,302 | 289.0 MB ✓ |
+| EfficientSAM-S | 200 | 106,124,065 | 106.1 MB ✓ |
+| RepViT-SAM | 200 | 109,331,037 | 109.3 MB ✓ |
+| EfficientViT-SAM-XL1 | 200 | 813,962,190 | 814.0 MB ✓ |
+| EfficientViT-SAM-XL0 | 200 | 468,233,450 | 468.2 MB ✓ |
+| EfficientViT-SAM-L2 | 200 | 245,906,024 | 245.9 MB ✓ |
+| EfficientViT-SAM-L1 | 200 | 191,099,563 | 191.1 MB ✓ |
+| YOLO11m-seg | 200 | 89,914,970 | 89.9 MB ✓ |
+| YOLO11l-seg | 200 | 110,878,178 | 110.9 MB ✓ |
+| YOLO11s-seg | 200 | 40,693,863 | 40.7 MB ✓ |
+| YOLOv8m-seg | 200 | 109,368,472 | 109.4 MB ✓ |
+| SAM2 Tiny | 200 | 154,901,169 | 154.9 MB ✓ (see correction 6 below) |
+| SAM2 Small | 200 | 183,343,347 | 183.3 MB ✓ |
+| SAM2 Base+ | 200 | 360,420,807 | 360.4 MB ✓ |
+| SAM2 Large | 200 | 909,999,041 | 910.0 MB ✓ |
+| SAM ViT-B | 200 | 375,865,882 | 375.9 MB ✓ |
+
 ## Registry corrections made in the harness
 
 1. **YOLO11n-seg size: 11.1 MB → 11.8 MB** (11,777,164 bytes returned;
@@ -61,21 +113,35 @@ moves later.
 2. **YOLO26 size: the main tool's "15 MB" progress text is wrong** — the
    model is 9,804,990 bytes (~9.8 MB). The harness does not repeat the 15 MB
    figure. (Main tool text untouched; flagging it here only.)
-3. **EfficientSAM-Ti decoder I/O: still unverified until the live run.**
-   The research could not verify decoder input/output tensor names/shapes
-   from a primary source. The harness does **not** assume them: at load it
-   logs `session.inputNames` / `outputNames`, and at decode time it builds
-   feeds from the graph's actual input names and tries prompt encodings in
-   order — `boxes [1,4]`, `point_coords [1,2,2]` + labels `[2,3]`,
-   `point_coords [1,1,2,2]` + labels `[1,1,2]`, then the 2-point form plus a
-   `(0,0,-1)` pad point — recording which one worked in the result row's
-   notes and in the exported JSON's `ioLog`. If none works, that
-   model×image row is recorded as `failed` with the error, not silently
-   scored. **After the live run, copy the logged I/O into the registry and
-   update this section.**
-   The same live-inspection path applies to MobileSAM and EdgeSAM decoders
-   (their expected names are checked against the graph and mismatches are
-   logged loudly), and to the custom-model slot (see below).
+3. **EfficientSAM-Ti decoder I/O: VERIFIED by the live bench run 2026-11-29, but the decoder fails.** Encoder inputs `[batched_images]`, outputs `[image_embeddings]`; decoder inputs `[image_embeddings, batched_point_coords, batched_point_labels, orig_im_size]`, outputs `[output_masks, iou_predictions, onnx::Shape_1830]`. Encoder used stretch NCHW ImageNet-normalised 1024, embedding `[1,256,64,64]`, ~9.5–9.7 s/image — but the decoder failed on every image for every prompt encoding tried ("box-prompt decode failed for every prompt encoding tried: null"). Out on decode failure, not a crash.
+4. **MobileSAM encoder input shape: HWC confirmed.** The `[H,W,3]` 0..255 recipe worked (embeddings `[1,256,64,64]`); prompt encoding used was points-2x2 (box converted to a 2x2 point grid) on every row.
+5. **Bench results 2026-11-29 (live, WASM — test browser had no GPU adapter; results JSON in `results-2026-11-29.json`):** FastSAM-s wins — mean coverage 34.3%, leakage 2.5%, mean mask 176,866 px. MobileSAM second — 32.9% coverage, 1.1% leakage, but mean mask 843,828 px (~5x FastSAM's — blob masks, not glyph-shaped). YOLO11n-seg 0% everywhere (COCO proposals don't fire on thin glyphs). EfficientSAM-Ti and EdgeSAM-3x both failed (decode failure; Cast(9) op unsupported by ORT 1.27.0). Verdict: keep FastSAM-s; the upgrade path is Kaleb's custom model. Caveat: FastSAM alone covers only 39.9% of GT on the 4096 image (the main tool's earlier full coverage there came with SAM2's help, now removed); the main tool's stroke fallback covers boxes FastSAM matches nothing on, which the arena scores separately.
+6. **SAM2 Tiny size: ~289 MB → 154.9 MB (Phase 3 correction).** The old
+   figure double-counted the encoder (`.onnx` 134,261,315 B +
+   `.ort` 134,451,280 B + decoder 20,639,854 B = 289,352,449 B). Only one
+   encoder copy is ever loaded: 134,261,315 + 20,639,854 = 154,901,169 B.
+   The phone-tab crash was runtime memory (Hiera activations + high-res
+   feature maps), not weight bytes — so weight-size bands are a rough
+   proxy only, and SAM2 Tiny/Small are flagged crash-suspect on mobile
+   despite being under 200 MB. The registry records 154.9 MB.
+7. **EfficientSAM-S failure flag (Phase 3).** Its decoder shares Ti's
+   architecture (same param count, same 16,565,728-byte size; different
+   LFS oid, so NOT byte-identical). Ti's decoder failed on every prompt
+   encoding in the Nov 29 bench, so S is likely to fail the same way —
+   benched early (rank 8) to settle the family cheaply.
+8. **External-data ONNX is not benchable** in the single-URL-fetch
+   harness: haotruong FastSAM-x (stub `.onnx` 137,837 B +
+   `fastsam_x.data` 288,894,080 B) and all onnx-community SAM2.1 exports
+   (`.onnx` stub + `.onnx_data`) are out for that reason. The registry
+   uses the SpatialHub single-file FastSAM-x and the SharpAI SAM2
+   exports instead.
+9. **Mobile-compat bands (Phase 3, Kaleb 2026-11-29):** likely-fine
+   < ~200 MB weights, gray-zone 200–400 MB (unproven on mobile, not
+   safe), mobile-out > ~400 MB. Bands are by weight size only and are
+   NOTES, not gates — nothing is excluded or demoted for its band.
+   Mobile is already covered by the models in the tool (FastSAM-s
+   47.6 MB, YOLO26 ~10 MB, LaMa 37 MB); desktop capability is the
+   bench's job.
 
 ## Ground truth — definitions and limits (read before trusting a number)
 
@@ -135,12 +201,28 @@ Any image whose dimensions match none of the four expected sizes gets kind
   of the YOLO box — or big match IoU ≥ 0.5, must touch the box expanded 5%
   per side) + the opacity test (block-max sampling, 75th percentile < 0.75;
   solid logos exempt). Box-prompted encoder-decoder models (MobileSAM,
-  EfficientSAM-Ti, EdgeSAM): the YOLO box is the prompt, and the opacity
-  test is applied on top as a post-step, per connected component of the raw
-  mask (letters are separate components, as they are separate instances in
-  FastSAM). The opacity toggle scores every model × image with the test
-  **on and off** (default "Both") from cached raw outputs — no model
-  re-run needed for the comparison.
+  EfficientSAM-Ti/S, EfficientViT-SAM, RepViT-SAM, EdgeSAM, SAM ViT-B):
+  the YOLO box is the prompt, and the opacity test is applied on top as a
+  post-step, per connected component of the raw mask (letters are separate
+  components, as they are separate instances in FastSAM). The opacity
+  toggle scores every model × image with the test **on and off** (default
+  "Both") from cached raw outputs — no model re-run needed for the
+  comparison.
+- **Frame size comes from the registry** (`input_size[0]`): most
+  encoder-decoder models encode at 1024; EfficientViT-SAM L0/L1/L2 encode
+  at 512, and box coordinates are mapped into that frame.
+- **SAM2 (bench-only)** feeds all three encoder outputs (`image_embed`,
+  `high_res_feats_0`, `high_res_feats_1`) to the decoder and picks the
+  highest-IoU of the 3 returned masks; the winning index is recorded in
+  the row notes. Its box-prompt encoding is unverified for the SharpAI
+  export — the harness tries the SAM convention first and records what
+  worked.
+- **YOLO-seg post-processing is derived from the live tensors**, not the
+  registry: the runner logs the actual `output0`/`output1` shapes and
+  derives anchor count, classes, coefficients and prototype size from
+  them, overriding the registry config with a loud log on mismatch. The
+  input name is likewise verified against the live graph (third-party
+  exports may name it differently), falling back to `inputNames[0]`.
 - **Sessions released between models**, so peak memory is measured per
   model in isolation and a phone tab never carries two models' weights at
   once. YOLO26 stays loaded (shared).
@@ -156,15 +238,19 @@ Any image whose dimensions match none of the four expected sizes gets kind
 
 ## Ranking rule
 
-Maximise coverage, leakage near zero, RAM as a hard gate:
-1. A model that crashes the tab (no rows) or fails to load/run is **out**,
-   regardless of quality.
+Maximise coverage, leakage near zero, RAM as a hard gate — the gate is
+now the **desktop** bench environment (Phase 3: Kaleb dropped iOS support
+priority; phone behaviour is recorded separately if tested but is no
+longer the gate):
+1. A model that crashes the tab (no rows) or fails to load/run on the
+   desktop bench is **out**, regardless of quality.
 2. Among the rest, models with mean leakage ≤ 5% rank above models with
    mean leakage > 5%.
 3. Within each group, by mean coverage descending; ties broken by smaller
    mean mask px (tighter masks).
-4. EdgeSAM-3x is ranked for signal only — it is bench-only and must not be
-   picked as the ship candidate however it scores.
+4. SAM2 (all sizes) and EdgeSAM-3x are ranked for signal only — they are
+   bench-only and must not be picked as the ship candidate however they
+   score.
 
 ## Custom-model slot
 
@@ -208,16 +294,24 @@ Extra requirements the harness enforces:
 ## Bench-run brief (for the live run — parent agent / real browser)
 
 Preparation only has been done so far. The live run is a separate step, in
-a real browser (desktop Chrome with WebGPU first; a phone run is the RAM
-gate that matters — SAM2 Tiny at ~289 MB crashed the tab, FastSAM-s at
-47.6 MB runs fine).
+a real browser (desktop Chrome is the gate; a phone run is optional signal
+only, not the RAM gate — SAM2 Tiny at ~154.9 MB of weights crashed the tab
+on the phone, FastSAM-s at 47.6 MB runs fine).
+
+**Environment caveat:** the cloud test browser has **no GPU adapter**, so
+all numbers will be WASM-only and WebGPU remains unmeasured. Expect WASM
+encodes of the big encoders (XL1 814 MB, SAM2 Large 910 MB, SAM ViT-B
+359 MB) to take minutes, not seconds — that is expected, not a failure.
 
 1. **Serve the arena dir locally** (any static server; `file://` will not
    work for the worker-free page the same way — use http):
    `cd ~/workspace/watermark-remover/arena && python3 -m http.server 8123`
    then open `http://localhost:8123/arena.html`.
    Verify: page loads, the ORT badge reads "onnxruntime-web 1.27.0 loaded",
-   no console errors.
+   no console errors. (For the cloud browser the arena must be on Pages —
+   push first, then open
+   `https://usbkayble.github.io/watermark-remover/arena/arena.html` and
+   wait out the ~10–17 min Pages cache if needed.)
 2. **Load the images, in this order:**
    a. Click **Generate sample image** (1024×768, in-app geometry).
    b. Pick the comic file (894×1280) via **Pick image files**.
@@ -235,49 +329,72 @@ gate that matters — SAM2 Tiny at ~289 MB crashed the tab, FastSAM-s at
    change the dropdown to the right box before benching. (The GT is
    re-built from the picks at bench time; changing a pick after a run
    requires re-running that image's models.)
-5. **Run bench** with all five models checked (default), opacity mode
+5. **Run bench** with all 22 models checked (default), opacity mode
    "Both". Suggested order is the rank order and is already the run order:
-   MobileSAM, EfficientSAM-Ti, YOLO11n-seg, FastSAM-s, EdgeSAM-3x last.
-   Watch the log: note each model's graph I/O lines, especially
-   EfficientSAM-Ti's decoder inputs/outputs (unverified — copy them into
-   the registry and update the "Registry corrections" section above), and
-   which prompt encoding each decoder actually used.
+   MobileSAM, EfficientSAM-Ti, YOLO11n-seg, FastSAM-s, EdgeSAM-3x,
+   EfficientViT-SAM-L0, FastSAM-x, EfficientSAM-S, RepViT-SAM,
+   EfficientViT-SAM-XL1, XL0, L2, L1, YOLO11m-seg, YOLO11l-seg,
+   YOLO11s-seg, YOLOv8m-seg, SAM2 Tiny, SAM2 Small, SAM2 Base+, SAM2
+   Large, SAM ViT-B last. (Ranks 1–5 can be re-run in the same session
+   for a single comparable table, or skipped if the Nov 29 JSON is reused
+   — note which in the report.) Watch the log: note each model's graph
+   I/O lines, especially EfficientViT-SAM / RepViT-SAM decoder
+   inputs/outputs (unverified — copy them into the registry and update
+   the "Registry corrections" section above), which prompt encoding each
+   decoder actually used, SAM2's three encoder outputs + which mask index
+   won on IoU, SAM ViT-B's `input_points`/`input_labels` vs SAM naming,
+   and YOLO11l-seg's actual `output0`/`output1` names/shapes.
 6. **If a model fails to load or a tab crashes:** record which model, on
    which image, with the exact error (or "tab crashed / OOM" if the page
    died). A crash is a result, not a re-run-until-it-works: that model is
-   out on RAM grounds. Do not re-run a crashed model with a smaller image
-   and present that as the bench — note it separately if tried.
+   out on the desktop gate. Do not re-run a crashed model with a smaller
+   image and present that as the bench — note it separately if tried.
 7. **Export results JSON** (button on the page) and keep the file with the
    run report. Record in the report, per model × image × opacity:
    coverage %, leakage %, mask px, encode ms, decode ms/box, load ms, peak
-   heap MB, provider (webgpu/wasm), and the one-line ranking summary the
-   page shows.
-8. **Phone run (the RAM gate):** repeat steps 1–7 on the phone browser if
-   possible, or at minimum run the top two contenders + FastSAM-s there.
-   `performance.memory` is Chrome-only, so on Safari/Firefox heap reads
-   `n/a` — the crash/no-crash outcome is the RAM signal there.
+   heap MB, provider (expect `wasm` throughout), and the one-line ranking
+   summary the page shows.
+8. **Phone run (optional signal only):** repeat steps 1–7 on the phone
+   browser if possible, or at minimum run the top two contenders +
+   FastSAM-s there. `performance.memory` is Chrome-only, so on
+   Safari/Firefox heap reads `n/a` — the crash/no-crash outcome is the
+   signal there. A phone crash is recorded as a mobile note, not a bench
+   failure.
 9. **Custom model (only if Kaleb has delivered weights):** load via the
    slot in § Custom-model slot above, then re-run the bench with the custom
-   checkbox enabled. It competes on the same numbers.
+   checkbox enabled. It competes on the same numbers. (If the custom model
+   is a SAM2-style encoder-decoder, the manifest needs `sam2: true` plus
+   `encoder_outputs: ["image_embed", "high_res_feats_0",
+   "high_res_feats_1"]` so the runner feeds all three encoder outputs.)
 
 ## Local verification done (preparation only)
 
-- `node --check arena.js` — passes.
+- `node --check arena.js` — passes (after the Phase 3 registry + runner
+  update).
 - Served the arena dir locally and curled the page + JS for 200s (see
   report to parent agent for the exact commands/results).
-- All five registry models' ONNX URLs + the YOLO26 URL verified HTTP 200
-  via `curl -L` on 2026-11-29 (table above). No 404s.
-- **Not** verified (needs the live browser run): any model loading in
-  ORT Web, any decode, any coverage/leakage number, EfficientSAM-Ti
-  decoder I/O names/shapes, MobileSAM's `[H,W,3]` encoder input shape
-  (the harness tries the registry recipe first and falls back to NCHW
-  normalised 1024, recording which one worked).
+- All 22 registry models' ONNX URLs + the YOLO26 URL verified HTTP 200
+  via `curl -L` on 2026-11-29 (tables above). No 404s.
+- **Not** verified (needs the live browser run): any Phase 3 model loading
+  in ORT Web, any decode, any coverage/leakage number, EfficientViT-SAM /
+  RepViT-SAM / SAM ViT-B decoder I/O names/shapes, SAM2's box-prompt
+  encoding for the SharpAI export, YOLO11l-seg's output tensor
+  names/shapes, FastSAM-x's expected `[1,37,21504]` output shape.
 
 ## Blockers / open questions for the live run
 
-- EfficientSAM-Ti decoder I/O names/shapes are unverified until the live
-  run logs them (harness handles this by inspection + candidate prompt
-  encodings, but the registry cannot be corrected until then).
+- EfficientSAM-Ti decoder I/O is now VERIFIED (see correction 3 above);
+  its decoder still fails every prompt encoding. EfficientSAM-S shares
+  that decoder architecture and is expected to fail the same way — the
+  bench settles it.
+- EfficientViT-SAM / RepViT-SAM / SAM ViT-B decoder I/O names/shapes are
+  unverified until the live run logs them (harness handles this by
+  inspection + candidate prompt encodings, but the registry cannot be
+  corrected until then).
+- SAM2's box-prompt encoding for the SharpAI export is undocumented
+  (README shows points only). The harness tries the SAM convention first
+  (two points, labels [2,3]) and records what worked; if none works, the
+  SAM2 rows are failed rows, not silent scores.
 - MobileSAM encoder input shape is registry-stated as `[H,W,3]` RGB 0–255
   for the Acly/t9749 export; other exports of the same weights take NCHW
   normalised input. The harness tries HWC first, NCHW on failure, and

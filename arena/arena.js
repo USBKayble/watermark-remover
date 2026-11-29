@@ -38,6 +38,19 @@ const CACHE_NAME = 'watermark-arena-v1';
 //   YOLO26 9,804,990 B (~9.8 MB; worker.js progress text says "15 MB").
 // No URL 404'd. The EdgeFirst yolo11n-seg path EXISTS, so the local
 // ultralytics export fallback was not needed (it stays documented here).
+//
+// Phase 3 expansion (2026-11-29): the ~50 MB phone-tab size cap is LIFTED
+// (Kaleb dropped iOS support priority; desktop bench is the primary gate).
+// 17 larger models appended as ranks 6–22, all URLs verified HTTP 200 via
+// curl -L 2026-11-29 (see ~/workspace/masking-arena-research-expansion.md
+// for the per-file verification log and the full registry spec). Mobile
+// compatibility is recorded per model as a NOTE only (mobile_compat /
+// mobile_note) — nothing is excluded or demoted for its band. Bands:
+// likely-fine < ~200 MB weights, gray-zone 200–400 MB (unproven, not
+// safe), mobile-out > ~400 MB. SAM2 Tiny is 154.9 MB loaded, NOT 289 MB
+// (the old figure double-counted encoder .onnx + .ort) — its phone-tab
+// crash was runtime memory, not weight bytes, so it is flagged
+// crash-suspect on mobile despite its band.
 const REGISTRY = {
   arena: 'watermark-remover-masking-v1',
   models: [
@@ -45,6 +58,7 @@ const REGISTRY = {
       id: 'mobilesam', rank: 1, kind: 'encoder-decoder',
       label: 'MobileSAM', license: 'Apache-2.0 (weights) / MIT (Acly ONNX export)',
       size_mb_total: 44.7, input_size: [1024, 1024],
+      mobile_compat: 'likely-fine', mobile_note: '44.7 MB weights, under the ~200 MB line.',
       files: [
         { role: 'encoder', url: 'https://huggingface.co/t9749/mobilesam-onnx/resolve/main/mobile_sam_image_encoder.onnx', size_mb: 28.2, sha256: '580f5fb648ea1062c0aabc26217aed56921985f03f0cbbd852bba81d760cc749' },
         { role: 'decoder', url: 'https://huggingface.co/t9749/mobilesam-onnx/resolve/main/sam_mask_decoder_single.onnx', size_mb: 16.5, sha256: '93915fc7c993ab9d59ab8c9ccd3bce37f7509c81ab4150a74abd4d2abbd8570d' },
@@ -59,6 +73,7 @@ const REGISTRY = {
       id: 'efficientsam-ti', rank: 2, kind: 'encoder-decoder',
       label: 'EfficientSAM-Ti', license: 'Apache-2.0',
       size_mb_total: 41.4, input_size: [1024, 1024],
+      mobile_compat: 'likely-fine', mobile_note: '41.4 MB weights, under the ~200 MB line.',
       files: [
         { role: 'encoder', url: 'https://huggingface.co/yunyangx/EfficientSAM/resolve/main/efficientsam_ti_encoder.onnx', size_mb: 24.8 },
         { role: 'decoder', url: 'https://huggingface.co/yunyangx/EfficientSAM/resolve/main/efficientsam_ti_decoder.onnx', size_mb: 16.6 },
@@ -81,6 +96,7 @@ const REGISTRY = {
       id: 'yolo11n-seg', rank: 3, kind: 'yolo-seg',
       label: 'YOLO11n-seg', license: 'AGPL-3.0 (Ultralytics)',
       size_mb_total: 11.8, input_size: [640, 640],
+      mobile_compat: 'likely-fine', mobile_note: '11.8 MB weights, under the ~200 MB line.',
       files: [
         { role: 'single', url: 'https://huggingface.co/EdgeFirst/yolo11-seg/resolve/main/onnx/yolo11n-seg-fp32.onnx', size_mb: 11.8, note: 'EdgeFirst path verified to exist 2026-11-29 (HTTP 200, 11,777,164 B). Fallback (not needed): export from https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11n-seg.pt (6.18 MB) with YOLO("yolo11n-seg.pt").export(format="onnx", opset=17, dynamic=False, simplify=True)' },
       ],
@@ -93,6 +109,7 @@ const REGISTRY = {
       id: 'fastsam-s', rank: 4, kind: 'yolo-seg', baseline: true,
       label: 'FastSAM-s (incumbent baseline)', license: 'Apache-2.0 (model) / AGPL-3.0 Ultralytics export provenance',
       size_mb_total: 47.6, input_size: [1024, 1024],
+      mobile_compat: 'likely-fine', mobile_note: '47.6 MB weights, under the ~200 MB line.',
       files: [
         { role: 'single', url: 'https://huggingface.co/anakhiu/fastsam-onnx/resolve/main/fastsam_s.onnx', size_mb: 47.6, sha256: '8663b25472f06d36fc90f9b6262318292b760403c69c240360da5d1a3509f1ea' },
       ],
@@ -107,6 +124,7 @@ const REGISTRY = {
       label: 'EdgeSAM-3x — BENCH-ONLY (NTU S-Lab 1.0 non-commercial, do not ship)',
       license: 'NTU S-Lab License 1.0 (NON-COMMERCIAL)',
       size_mb_total: 38.0, input_size: [1024, 1024],
+      mobile_compat: 'likely-fine', mobile_note: '38.0 MB weights, under the ~200 MB line.',
       files: [
         { role: 'encoder', url: 'https://huggingface.co/chongzhou/EdgeSAM/resolve/main/edge_sam_3x_encoder.onnx', size_mb: 22.1 },
         { role: 'decoder', url: 'https://huggingface.co/chongzhou/EdgeSAM/resolve/main/edge_sam_3x_decoder.onnx', size_mb: 15.9 },
@@ -116,6 +134,279 @@ const REGISTRY = {
       decoder_inputs: ['image_embeddings', 'boxes'],
       decoder_outputs: ['low_res_masks', 'iou_predictions'],
       mask_from_output: 'threshold low_res_masks logits at 0, upsample to original image size',
+    },
+    // --- Phase 3 expansion (ranks 6–22, 2026-11-29) ---
+    {
+      id: 'efficientvit-sam-l0', rank: 6, kind: 'encoder-decoder',
+      label: 'EfficientViT-SAM-L0', license: 'Apache-2.0',
+      size_mb_total: 139.6, input_size: [512, 512],
+      mobile_compat: 'likely-fine', mobile_note: '139.6 MB weights, under the ~200 MB line.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l0_encoder.onnx', size_mb: 123.1 },
+        { role: 'decoder', url: 'https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l0_decoder.onnx', size_mb: 16.5 },
+      ],
+      preprocess: { resize: 'long-side to 512, keep aspect', normalize: 'SAM/ImageNet normalize', pad: 'to 512x512' },
+      prompt: { type: 'box', encoding: 'two points, labels [2,3], coords in 512 frame (verify against graph at bench time)' },
+      decoder_inputs_unverified: true,
+      decoder_outputs_unverified: true,
+      mask_from_output: 'threshold mask logits at 0, upsample to original image size',
+      accuracy: { coco_gt_box_miou: 78.5, note: 'GT-box mIoU beats SAM ViT-H (77.4); survey arXiv:2410.04960 Tables 6-7' },
+    },
+    {
+      id: 'fastsam-x', rank: 7, kind: 'yolo-seg',
+      label: 'FastSAM-x', license: 'Apache-2.0 (model) / AGPL-3.0 Ultralytics export provenance',
+      size_mb_total: 289.0, input_size: [1024, 1024],
+      mobile_compat: 'gray-zone', mobile_note: '289.0 MB weights; plain CNN so runtime memory should track weights, but unproven on mobile.',
+      files: [
+        { role: 'single', url: 'https://huggingface.co/SpatialHub/fastsam-onnx/resolve/main/FastSAM-x.onnx', size_mb: 289.0, note: 'Single-file export, weights inline. Do NOT use haotruong-hitlab/fastsam-x-onnx — external-data stub (.onnx 137,837 B + fastsam_x.data 288,894,080 B), not loadable via single-URL fetch.' },
+      ],
+      preprocess: { resize: 'letterbox to 1024x1024, keep aspect', normalize: 'divide by 255 (0..1)', pad: '114/255, top-left' },
+      prompt: { type: 'auto', usage: 'run once; assemble instances whose boxes overlap the YOLO26 watermark box (same as FastSAM-s)' },
+      output: { output0: '[1,37,21504] float32 — per anchor: 4 box xywh + 1 score + 32 mask coefficients (EXPECTED, same as FastSAM-s; verify at bench time)', output1: '[1,32,256,256] float32 — mask prototypes' },
+      mask_from_output: 'mask = sigmoid(coeffs . protos), crop to box, threshold 0.5; then current opacity test (block-max sampling, 75th percentile < 0.75)',
+      accuracy: { coco_instance_seg_ap: 37.9, note: 'FastSAM paper; SAM-H 46.5 for reference' },
+    },
+    {
+      id: 'efficientsam-s', rank: 8, kind: 'encoder-decoder',
+      label: 'EfficientSAM-S', license: 'Apache-2.0',
+      size_mb_total: 106.1, input_size: [1024, 1024],
+      mobile_compat: 'likely-fine', mobile_note: '106.1 MB weights, under the ~200 MB line.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/yunyangx/EfficientSAM/resolve/main/efficientsam_s_encoder.onnx', size_mb: 89.6 },
+        { role: 'decoder', url: 'https://huggingface.co/yunyangx/EfficientSAM/resolve/main/efficientsam_s_decoder.onnx', size_mb: 16.6 },
+      ],
+      preprocess: { resize: 'STRETCH to 1024x1024 (aspect NOT preserved, per reference impl)', normalize: 'SAM/ImageNet normalize, values float32', pad: 'none' },
+      prompt: { type: 'box', encoding: 'two points labels [2,3], coords scaled into 1024 space' },
+      decoder_inputs_expected: { image_embeddings: '[1,256,64,64] float32', batched_point_coords: 'float32 (per Ti live graph)', batched_point_labels: 'float32 (per Ti live graph)', orig_im_size: '[2] float32' },
+      decoder_inputs_unverified: true,
+      decoder_outputs_unverified: true,
+      failure_flag: 'EfficientSAM-Ti decoder failed on EVERY prompt encoding in the Nov 29 bench (live graph I/O verified: batched_images/image_embeddings, decoder batched_point_coords/labels — still fails). S shares the decoder architecture with Ti (same param count, same 16,565,728-byte size; different LFS oid, so NOT byte-identical). Bench early to settle whether the whole EfficientSAM family is dead in ORT Web.',
+      mask_from_output: 'threshold logits at 0, stretch back to original aspect',
+      accuracy: { coco_gt_box_miou: 76.1, note: 'Ti 74.7 for comparison' },
+    },
+    {
+      id: 'repvit-sam', rank: 9, kind: 'encoder-decoder',
+      label: 'RepViT-SAM', license: 'Apache-2.0 (paper/code/weights; ONNX export is community, no licence file on the export repo)',
+      size_mb_total: 109.3, input_size: [1024, 1024],
+      mobile_compat: 'likely-fine', mobile_note: '109.3 MB weights, under the ~200 MB line.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/sbchoi/repvit-sam/resolve/main/repvit_sam_image_encoder.onnx', size_mb: 92.8 },
+        { role: 'decoder', url: 'https://huggingface.co/sbchoi/repvit-sam/resolve/main/repvit_sam_image_decoder.onnx', size_mb: 16.5 },
+      ],
+      preprocess: { resize: 'long-side to 1024, keep aspect', normalize: 'SAM/ImageNet normalize', pad: 'to 1024x1024' },
+      prompt: { type: 'box', encoding: 'two points, labels [2,3], coords in 1024 frame (verify against graph at bench time)' },
+      decoder_inputs_unverified: true,
+      decoder_outputs_unverified: true,
+      mask_from_output: 'threshold mask logits at 0, upsample to original image size',
+      accuracy: { coco_gt_box_miou: 75.1, note: 'Survey arXiv:2410.04960 Tables 6-7; paper reports ~10x faster encoder than MobileSAM on mobile' },
+    },
+    {
+      id: 'efficientvit-sam-xl1', rank: 10, kind: 'encoder-decoder',
+      label: 'EfficientViT-SAM-XL1 (accuracy ceiling)', license: 'Apache-2.0',
+      size_mb_total: 814.0, input_size: [1024, 1024],
+      mobile_compat: 'mobile-out', mobile_note: '814.0 MB weights. Desktop bench only.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/xl1_encoder.onnx', size_mb: 797.5 },
+        { role: 'decoder', url: 'https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/xl1_decoder.onnx', size_mb: 16.5 },
+      ],
+      preprocess: { resize: 'long-side to 1024, keep aspect', normalize: 'SAM/ImageNet normalize', pad: 'to 1024x1024' },
+      prompt: { type: 'box', encoding: 'two points, labels [2,3], coords in 1024 frame (verify against graph at bench time)' },
+      decoder_inputs_unverified: true,
+      decoder_outputs_unverified: true,
+      mask_from_output: 'threshold mask logits at 0, upsample to original image size',
+      accuracy: { coco_gt_box_miou: 79.9, note: 'Highest published GT-box mIoU in the arena; beats SAM ViT-H (77.4 / 46.5)' },
+    },
+    {
+      id: 'efficientvit-sam-xl0', rank: 11, kind: 'encoder-decoder',
+      label: 'EfficientViT-SAM-XL0', license: 'Apache-2.0',
+      size_mb_total: 468.2, input_size: [1024, 1024],
+      mobile_compat: 'mobile-out', mobile_note: '468.2 MB weights. Desktop bench only.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/xl0_encoder.onnx', size_mb: 451.8 },
+        { role: 'decoder', url: 'https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/xl0_decoder.onnx', size_mb: 16.5 },
+      ],
+      preprocess: { resize: 'long-side to 1024, keep aspect', normalize: 'SAM/ImageNet normalize', pad: 'to 1024x1024' },
+      prompt: { type: 'box', encoding: 'two points, labels [2,3], coords in 1024 frame (verify against graph at bench time)' },
+      decoder_inputs_unverified: true,
+      decoder_outputs_unverified: true,
+      mask_from_output: 'threshold mask logits at 0, upsample to original image size',
+      accuracy: { coco_map_vitdet_boxes: 47.5, note: 'GT-box mIoU not reported separately for XL0; expect between L0 (78.5) and XL1 (79.9)' },
+    },
+    {
+      id: 'efficientvit-sam-l2', rank: 12, kind: 'encoder-decoder',
+      label: 'EfficientViT-SAM-L2', license: 'Apache-2.0',
+      size_mb_total: 245.9, input_size: [512, 512],
+      mobile_compat: 'gray-zone', mobile_note: '245.9 MB weights; unproven on mobile, not safe.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l2_encoder.onnx', size_mb: 229.4 },
+        { role: 'decoder', url: 'https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l2_decoder.onnx', size_mb: 16.5 },
+      ],
+      preprocess: { resize: 'long-side to 512, keep aspect', normalize: 'SAM/ImageNet normalize', pad: 'to 512x512' },
+      prompt: { type: 'box', encoding: 'two points, labels [2,3], coords in 512 frame (verify against graph at bench time)' },
+      decoder_inputs_unverified: true,
+      decoder_outputs_unverified: true,
+      mask_from_output: 'threshold mask logits at 0, upsample to original image size',
+      accuracy: { coco_map_vitdet_boxes: 46.6, note: 'Bench only if L0 looks good' },
+    },
+    {
+      id: 'efficientvit-sam-l1', rank: 13, kind: 'encoder-decoder',
+      label: 'EfficientViT-SAM-L1', license: 'Apache-2.0',
+      size_mb_total: 191.1, input_size: [512, 512],
+      mobile_compat: 'likely-fine', mobile_note: '191.1 MB weights, just under the ~200 MB line.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l1_encoder.onnx', size_mb: 174.6 },
+        { role: 'decoder', url: 'https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l1_decoder.onnx', size_mb: 16.5 },
+      ],
+      preprocess: { resize: 'long-side to 512, keep aspect', normalize: 'SAM/ImageNet normalize', pad: 'to 512x512' },
+      prompt: { type: 'box', encoding: 'two points, labels [2,3], coords in 512 frame (verify against graph at bench time)' },
+      decoder_inputs_unverified: true,
+      decoder_outputs_unverified: true,
+      mask_from_output: 'threshold mask logits at 0, upsample to original image size',
+      accuracy: { coco_map_vitdet_boxes: 46.2, note: 'Bench only if L0 looks good' },
+    },
+    {
+      id: 'yolo11m-seg', rank: 14, kind: 'yolo-seg',
+      label: 'YOLO11m-seg', license: 'AGPL-3.0 (Ultralytics)',
+      size_mb_total: 89.9, input_size: [640, 640],
+      mobile_compat: 'likely-fine', mobile_note: '89.9 MB weights, under the ~200 MB line.',
+      files: [
+        { role: 'single', url: 'https://huggingface.co/EdgeFirst/yolo11-seg/resolve/main/onnx/yolo11m-seg-fp32.onnx', size_mb: 89.9, note: 'FP16 variant also exists (45,049,374 B); fp32 is the pick for accuracy parity with n-seg.' },
+      ],
+      preprocess: { resize: 'letterbox to 640x640, keep aspect', normalize: 'divide by 255 (0..1)', pad: '114/255, centred' },
+      prompt: { type: 'auto', usage: 'run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks' },
+      output: { output0: '[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients', output1: '[1,32,160,160] — mask prototypes' },
+      mask_from_output: 'NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image',
+      accuracy: { coco_mapmask: 41.5, note: 'Ultralytics docs; n-seg 32.0 for comparison' },
+    },
+    {
+      id: 'yolo11l-seg', rank: 15, kind: 'yolo-seg',
+      label: 'YOLO11l-seg', license: 'AGPL-3.0 (Ultralytics)',
+      size_mb_total: 110.9, input_size: [640, 640],
+      mobile_compat: 'likely-fine', mobile_note: '110.9 MB weights, under the ~200 MB line.',
+      files: [
+        { role: 'single', url: 'https://huggingface.co/mobilint/YOLO11l-seg/resolve/main/yolo11l-seg.onnx', size_mb: 110.9, note: 'Third-party export (mobilint), not Ultralytics/EdgeFirst — verify output tensor names/shapes at bench time before trusting the yolo-seg runner.' },
+      ],
+      preprocess: { resize: 'letterbox to 640x640, keep aspect', normalize: 'divide by 255 (0..1)', pad: '114/255, centred' },
+      prompt: { type: 'auto', usage: 'run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks' },
+      output: { output0: '[1,116,8400] — EXPECTED, verify at bench time (third-party export)', output1: '[1,32,160,160] — EXPECTED, verify at bench time' },
+      mask_from_output: 'NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image',
+      accuracy: { coco_mapmask: 42.9, note: 'Ultralytics docs' },
+    },
+    {
+      id: 'yolo11s-seg', rank: 16, kind: 'yolo-seg',
+      label: 'YOLO11s-seg', license: 'AGPL-3.0 (Ultralytics)',
+      size_mb_total: 40.7, input_size: [640, 640],
+      mobile_compat: 'likely-fine', mobile_note: '40.7 MB weights, under the ~200 MB line.',
+      files: [
+        { role: 'single', url: 'https://huggingface.co/EdgeFirst/yolo11-seg/resolve/main/onnx/yolo11s-seg-fp32.onnx', size_mb: 40.7 },
+      ],
+      preprocess: { resize: 'letterbox to 640x640, keep aspect', normalize: 'divide by 255 (0..1)', pad: '114/255, centred' },
+      prompt: { type: 'auto', usage: 'run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks' },
+      output: { output0: '[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients', output1: '[1,32,160,160] — mask prototypes' },
+      mask_from_output: 'NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image',
+      accuracy: { coco_mapmask: 37.8, note: 'Ultralytics docs; bench after m/l' },
+    },
+    {
+      id: 'yolov8m-seg', rank: 17, kind: 'yolo-seg',
+      label: 'YOLOv8m-seg', license: 'AGPL-3.0 (Ultralytics)',
+      size_mb_total: 109.4, input_size: [640, 640],
+      mobile_compat: 'likely-fine', mobile_note: '109.4 MB weights, under the ~200 MB line.',
+      files: [
+        { role: 'single', url: 'https://huggingface.co/EdgeFirst/yolov8-seg/resolve/main/onnx/yolov8m-seg-fp32.onnx', size_mb: 109.4, note: 'EdgeFirst yolov8-seg ships n/s/m only — no prebuilt yolov8x-seg ONNX exists there.' },
+      ],
+      preprocess: { resize: 'letterbox to 640x640, keep aspect', normalize: 'divide by 255 (0..1)', pad: '114/255, centred' },
+      prompt: { type: 'auto', usage: 'run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks' },
+      output: { output0: '[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients', output1: '[1,32,160,160] — mask prototypes' },
+      mask_from_output: 'NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image',
+      accuracy: { coco_mapmask: 40.8, note: 'Ultralytics docs (v8m-seg)' },
+    },
+    {
+      id: 'sam2-tiny', rank: 18, kind: 'encoder-decoder', sam2: true, bench_only: true,
+      bench_only_reason: 'SAM2 was dropped from the tool for crashing Kaleb\'s phone tab — bench to measure what the tool gives up, do not ship without Kaleb explicitly re-accepting SAM2',
+      label: 'SAM2 Tiny — BENCH-ONLY (dropped from tool; measures what the tool gives up)', license: 'Apache-2.0 (Meta SAM2; SharpAI re-export)',
+      size_mb_total: 154.9, input_size: [1024, 1024],
+      mobile_compat: 'likely-fine', mobile_note: '154.9 MB weights is under the ~200 MB line BY WEIGHT, but this exact model crashed Kaleb\'s phone tab — runtime memory (Hiera activations + high-res feature maps), not weight bytes, was the likely killer. Treat as crash-suspect on mobile regardless of band.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/SharpAI/sam2-hiera-tiny-onnx/resolve/main/encoder.onnx', size_mb: 134.3, note: 'Do NOT also load encoder.with_runtime_opt.ort (134,451,280 B) — loading both is how the "~289 MB" mis-measurement happened. Pick one.' },
+        { role: 'decoder', url: 'https://huggingface.co/SharpAI/sam2-hiera-tiny-onnx/resolve/main/decoder.onnx', size_mb: 20.6 },
+      ],
+      preprocess: { resize: 'long-side to 1024, keep aspect', normalize: 'SAM2 normalize (ImageNet mean/std), values float32', pad: 'to 1024x1024' },
+      prompt: { type: 'box', encoding: 'box prompt encoding UNVERIFIED for this export (README shows points only) — try SAM convention (two points, labels [2,3]) first, record what works' },
+      encoder_outputs: ['image_embed', 'high_res_feats_0', 'high_res_feats_1'],
+      decoder_inputs: ['image_embed', 'high_res_feats_0', 'high_res_feats_1', 'point_coords', 'point_labels', 'mask_input', 'has_mask_input'],
+      decoder_outputs: ['masks', 'iou_predictions', 'low_res_masks'],
+      mask_from_output: 'pick the mask with the highest iou_predictions; threshold logits at 0; upsample 256x256 to original image size',
+      accuracy: { sa_v_test_jf: 76.5, note: 'No per-size COCO GT-box mIoU published for Tiny; SAM2-B+ is 75.7 (survey)' },
+    },
+    {
+      id: 'sam2-small', rank: 19, kind: 'encoder-decoder', sam2: true, bench_only: true,
+      bench_only_reason: 'SAM2 was dropped from the tool for crashing Kaleb\'s phone tab — bench to measure what the tool gives up, do not ship without Kaleb explicitly re-accepting SAM2',
+      label: 'SAM2 Small — BENCH-ONLY (dropped from tool; measures what the tool gives up)', license: 'Apache-2.0 (Meta SAM2; SharpAI re-export)',
+      size_mb_total: 183.3, input_size: [1024, 1024],
+      mobile_compat: 'likely-fine', mobile_note: '183.3 MB weights is under the ~200 MB line BY WEIGHT, but same Hiera memory-hunger caveat as Tiny — crash-suspect on mobile in practice.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/SharpAI/sam2-hiera-small-onnx/resolve/main/encoder.onnx', size_mb: 162.7 },
+        { role: 'decoder', url: 'https://huggingface.co/SharpAI/sam2-hiera-small-onnx/resolve/main/decoder.onnx', size_mb: 20.6 },
+      ],
+      preprocess: { resize: 'long-side to 1024, keep aspect', normalize: 'SAM2 normalize (ImageNet mean/std), values float32', pad: 'to 1024x1024' },
+      prompt: { type: 'box', encoding: 'box prompt encoding UNVERIFIED for this export — try SAM convention (two points, labels [2,3]) first, record what works' },
+      encoder_outputs: ['image_embed', 'high_res_feats_0', 'high_res_feats_1'],
+      decoder_inputs: ['image_embed', 'high_res_feats_0', 'high_res_feats_1', 'point_coords', 'point_labels', 'mask_input', 'has_mask_input'],
+      decoder_outputs: ['masks', 'iou_predictions', 'low_res_masks'],
+      mask_from_output: 'pick the mask with the highest iou_predictions; threshold logits at 0; upsample 256x256 to original image size',
+      accuracy: { sa_v_test_jf: 76.6, note: 'No per-size COCO GT-box mIoU published for Small.' },
+    },
+    {
+      id: 'sam2-base-plus', rank: 20, kind: 'encoder-decoder', sam2: true, bench_only: true,
+      bench_only_reason: 'SAM2 was dropped from the tool for crashing Kaleb\'s phone tab — bench to measure what the tool gives up, do not ship without Kaleb explicitly re-accepting SAM2',
+      label: 'SAM2 Base+ — BENCH-ONLY (dropped from tool; measures what the tool gives up)', license: 'Apache-2.0 (Meta SAM2; SharpAI re-export)',
+      size_mb_total: 360.4, input_size: [1024, 1024],
+      mobile_compat: 'gray-zone', mobile_note: '360.4 MB weights; unproven on mobile, not safe.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/SharpAI/sam2-hiera-base-plus-onnx/resolve/main/encoder.onnx', size_mb: 339.8 },
+        { role: 'decoder', url: 'https://huggingface.co/SharpAI/sam2-hiera-base-plus-onnx/resolve/main/decoder.onnx', size_mb: 20.6 },
+      ],
+      preprocess: { resize: 'long-side to 1024, keep aspect', normalize: 'SAM2 normalize (ImageNet mean/std), values float32', pad: 'to 1024x1024' },
+      prompt: { type: 'box', encoding: 'box prompt encoding UNVERIFIED for this export — try SAM convention (two points, labels [2,3]) first, record what works' },
+      encoder_outputs: ['image_embed', 'high_res_feats_0', 'high_res_feats_1'],
+      decoder_inputs: ['image_embed', 'high_res_feats_0', 'high_res_feats_1', 'point_coords', 'point_labels', 'mask_input', 'has_mask_input'],
+      decoder_outputs: ['masks', 'iou_predictions', 'low_res_masks'],
+      mask_from_output: 'pick the mask with the highest iou_predictions; threshold logits at 0; upsample 256x256 to original image size',
+      accuracy: { coco_gt_box_miou: 75.7, note: 'GT-box mIoU vs SAM-H 77.4 (survey); SA-23 1-click 61.9' },
+    },
+    {
+      id: 'sam2-large', rank: 21, kind: 'encoder-decoder', sam2: true, bench_only: true,
+      bench_only_reason: 'SAM2 was dropped from the tool for crashing Kaleb\'s phone tab — bench to measure what the tool gives up, do not ship without Kaleb explicitly re-accepting SAM2',
+      label: 'SAM2 Large — BENCH-ONLY (dropped from tool; measures what the tool gives up)', license: 'Apache-2.0 (Meta SAM2; SharpAI re-export)',
+      size_mb_total: 910.0, input_size: [1024, 1024],
+      mobile_compat: 'mobile-out', mobile_note: '910.0 MB weights. Desktop bench only.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/SharpAI/sam2-hiera-large-onnx/resolve/main/encoder.onnx', size_mb: 889.4 },
+        { role: 'decoder', url: 'https://huggingface.co/SharpAI/sam2-hiera-large-onnx/resolve/main/decoder.onnx', size_mb: 20.6 },
+      ],
+      preprocess: { resize: 'long-side to 1024, keep aspect', normalize: 'SAM2 normalize (ImageNet mean/std), values float32', pad: 'to 1024x1024' },
+      prompt: { type: 'box', encoding: 'box prompt encoding UNVERIFIED for this export — try SAM convention (two points, labels [2,3]) first, record what works' },
+      encoder_outputs: ['image_embed', 'high_res_feats_0', 'high_res_feats_1'],
+      decoder_inputs: ['image_embed', 'high_res_feats_0', 'high_res_feats_1', 'point_coords', 'point_labels', 'mask_input', 'has_mask_input'],
+      decoder_outputs: ['masks', 'iou_predictions', 'low_res_masks'],
+      mask_from_output: 'pick the mask with the highest iou_predictions; threshold logits at 0; upsample 256x256 to original image size',
+      accuracy: { sa_v_test_jf: 79.5, note: 'No per-size COCO GT-box mIoU published for Large; SA-23 1-click 63.6.' },
+    },
+    {
+      id: 'sam-vit-b', rank: 22, kind: 'encoder-decoder',
+      label: 'SAM ViT-B (original SAM reference)', license: 'Apache-2.0',
+      size_mb_total: 375.9, input_size: [1024, 1024],
+      mobile_compat: 'gray-zone', mobile_note: '375.9 MB weights; unproven on mobile, not safe. Desktop bench only; record only.',
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/onnx-community/sam-vit-base-ONNX/resolve/main/onnx/vision_encoder.onnx', size_mb: 359.3, note: 'Single-file export, weights inline. FP16 variant also exists (180,407,076 B) — untested in ORT Web WASM; not the pick.' },
+        { role: 'decoder', url: 'https://huggingface.co/onnx-community/sam-vit-base-ONNX/resolve/main/onnx/prompt_encoder_mask_decoder.onnx', size_mb: 16.5 },
+      ],
+      preprocess: { resize: 'long-side to 1024, keep aspect', normalize: 'SAM/ImageNet normalize (transformers preprocessor)', pad: 'to 1024x1024' },
+      prompt: { type: 'box', encoding: 'UNVERIFIED — transformers.js export; decoder inputs likely image_embeddings + input_points/input_labels (transformers naming), NOT SAM\'s point_coords/point_labels. Inspect the graph at bench time; do not assume SAM conventions.' },
+      decoder_inputs_unverified: true,
+      decoder_outputs_unverified: true,
+      mask_from_output: 'threshold mask logits at 0, upsample to original image size',
+      accuracy: { sa23_1click_miou: 55.9, note: 'COCO GT-box mIoU for ViT-B not found in the survey excerpt — recorded as unverified, not guessed. SAM-H is 77.4.' },
     },
   ],
 };
@@ -712,10 +1003,11 @@ function applyOpacityToMask(rawMask, img) {
 
 // ---------------------------------------------------------------- encoder-decoder candidates
 const SAM_MEAN = [0.485, 0.456, 0.406], SAM_STD = [0.229, 0.224, 0.225];
-// NCHW ImageNet-normalised 1024x1024 tensor. `mode`: 'longside' (keep
-// aspect, centre-pad with the normalised-black value) or 'stretch'.
-function samEncodeInput(rgba, srcW, srcH, mode) {
-  const S = 1024, plane = S * S;
+// NCHW ImageNet-normalised tensor at `frame` x `frame` (default 1024).
+// `mode`: 'longside' (keep aspect, centre-pad with the normalised-black
+// value) or 'stretch'. EfficientViT-SAM L0/L1/L2 encode at 512.
+function samEncodeInput(rgba, srcW, srcH, mode, frame) {
+  const S = frame || 1024, plane = S * S;
   const input = new Float32Array(3 * plane);
   let w, h, ox, oy, scale;
   if (mode === 'stretch') { w = S; h = S; ox = 0; oy = 0; scale = null; }
@@ -756,17 +1048,18 @@ function mobilesamEncodeInput(rgba, srcW, srcH) {
   }
   return { input, dims: [h, w, 3], w, h, scale };
 }
-function boxTo1024(box, img, mode) {
-  // Map an original-image box into the encoder's 1024 frame.
+function boxTo1024(box, img, mode, frame) {
+  // Map an original-image box into the encoder's `frame` frame.
+  const F = frame || 1024;
   if (mode === 'stretch') {
     return {
-      x1: box.x / img.w * 1024, y1: box.y / img.h * 1024,
-      x2: (box.x + box.w) / img.w * 1024, y2: (box.y + box.h) / img.h * 1024,
+      x1: box.x / img.w * F, y1: box.y / img.h * F,
+      x2: (box.x + box.w) / img.w * F, y2: (box.y + box.h) / img.h * F,
     };
   }
-  const scale = 1024 / Math.max(img.w, img.h);
+  const scale = F / Math.max(img.w, img.h);
   const w = Math.round(img.w * scale), h = Math.round(img.h * scale);
-  const ox = Math.floor((1024 - w) / 2), oy = Math.floor((1024 - h) / 2);
+  const ox = Math.floor((F - w) / 2), oy = Math.floor((F - h) / 2);
   return {
     x1: ox + box.x * scale, y1: oy + box.y * scale,
     x2: ox + (box.x + box.w) * scale, y2: oy + (box.y + box.h) * scale,
@@ -774,7 +1067,10 @@ function boxTo1024(box, img, mode) {
 }
 // Upsample a low-res float mask (logits) to the original image and
 // threshold at 0. `mode` matches the encoder resize ('longside'|'stretch').
-function logitsToMask(logits, lw, lh, img, mode) {
+// `frame` is the encoder frame size (default 1024; 512 for EfficientViT
+// L0/L1/L2) — the low-res mask lives in that padded frame.
+function logitsToMask(logits, lw, lh, img, mode, frame) {
+  const F = frame || 1024;
   const { w, h } = img;
   const out = new Uint8Array(w * h);
   if (mode === 'stretch') {
@@ -786,16 +1082,16 @@ function logitsToMask(logits, lw, lh, img, mode) {
     }
     return out;
   }
-  // Long-side: the low-res mask is in the padded 1024 frame; map back.
-  const scale = 1024 / Math.max(w, h);
+  // Long-side: the low-res mask is in the padded `frame` frame; map back.
+  const scale = F / Math.max(w, h);
   const mw = Math.round(w * scale), mh = Math.round(h * scale);
-  const ox = Math.floor((1024 - mw) / 2), oy = Math.floor((1024 - mh) / 2);
+  const ox = Math.floor((F - mw) / 2), oy = Math.floor((F - mh) / 2);
   for (let y = 0; y < h; y++) {
-    const my = Math.min(1023, Math.floor(oy + (y + 0.5) * scale));
-    const ly = Math.min(lh - 1, Math.floor(my / 1024 * lh));
+    const my = Math.min(F - 1, Math.floor(oy + (y + 0.5) * scale));
+    const ly = Math.min(lh - 1, Math.floor(my / F * lh));
     for (let x = 0; x < w; x++) {
-      const mx = Math.min(1023, Math.floor(ox + (x + 0.5) * scale));
-      const lx = Math.min(lw - 1, Math.floor(mx / 1024 * lw));
+      const mx = Math.min(F - 1, Math.floor(ox + (x + 0.5) * scale));
+      const lx = Math.min(lw - 1, Math.floor(mx / F * lw));
       if (logits[ly * lw + lx] > 0) out[y * w + x] = 1;
     }
   }
@@ -810,20 +1106,27 @@ function pickMaskOutput(out) {
   });
   return { name: ranked[0], tensor: out[ranked[0]] };
 }
-// Box-prompted decode. Builds feeds from the decoder's ACTUAL input names
-// (inspected at load) so the EfficientSAM-Ti unverified I/O is discovered
+// Box-prompted decode. `embFeeds` is a map of embedding input name ->
+// tensor (one entry for SAM-style decoders, three for SAM2: image_embed
+// + high_res_feats_0/1). Builds the rest of the feeds from the decoder's
+// ACTUAL input names (inspected at load) so unverified I/O is discovered
 // at run time instead of assumed. Tries candidate prompt encodings in
 // order and records which one worked in io_log:
 //   (a) boxes [1,4]            (EdgeSAM native)
 //   (b) point_coords [1,2,2] + point_labels [1,2], labels [2,3] (SAM box)
 //   (c) point_coords [1,1,2,2] + point_labels [1,1,2] (EfficientSAM card)
 //   (d) (b) + pad point (0,0,-1) per SAM convention
+//   (e) input_points [1,2,2] + input_labels [1,2] (transformers naming,
+//       SAM ViT-B)
+//   (f) (e) with int64 labels
+//   (g) (b) with int64 labels
 // Optional inputs present in the graph (mask_input, has_mask_input,
-// orig_im_size) are supplied with SAM defaults.
-async function decodeBoxPrompt(decSession, decInfo, embeddings, box1024, img, mode) {
+// orig_im_size) are supplied with SAM defaults. For SAM2 (`sam2` true)
+// the decoder returns 3 masks [1,3,256,256] — the highest-IoU plane is
+// picked and recorded in the note.
+async function decodeBoxPrompt(decSession, decInfo, embFeeds, box1024, img, mode, frame, sam2) {
   const names = decInfo.inputs;
   const has = (n) => names.includes(n);
-  const embName = has('image_embeddings') ? 'image_embeddings' : names[0];
   const attempts = [];
   if (has('boxes')) attempts.push({ kind: 'boxes', feeds: { boxes: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2], [1, 4]) } });
   attempts.push({
@@ -844,11 +1147,29 @@ async function decodeBoxPrompt(decSession, decInfo, embeddings, box1024, img, mo
       point_labels: new ort.Tensor('float32', [2, 3, -1], [1, 3]),
     },
   });
+  attempts.push({
+    kind: 'input-points-2x2', feeds: {
+      input_points: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2], [1, 2, 2]),
+      input_labels: new ort.Tensor('float32', [2, 3], [1, 2]),
+    },
+  });
+  attempts.push({
+    kind: 'input-points-2x2-int64', feeds: {
+      input_points: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2], [1, 2, 2]),
+      input_labels: new ort.Tensor('int64', new BigInt64Array([2n, 3n]), [1, 2]),
+    },
+  });
+  attempts.push({
+    kind: 'points-2x2-int64', feeds: {
+      point_coords: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2], [1, 2, 2]),
+      point_labels: new ort.Tensor('int64', new BigInt64Array([2n, 3n]), [1, 2]),
+    },
+  });
   let lastErr = null;
   for (const att of attempts) {
     // Skip attempts whose inputs the graph does not have.
     if (Object.keys(att.feeds).some(k => !has(k))) continue;
-    const feeds = Object.assign({}, { [embName]: embeddings }, att.feeds);
+    const feeds = Object.assign({}, embFeeds, att.feeds);
     if (has('mask_input')) feeds.mask_input = new ort.Tensor('float32', new Float32Array(256 * 256), [1, 1, 256, 256]);
     if (has('has_mask_input')) feeds.has_mask_input = new ort.Tensor('float32', [0], [1]);
     if (has('orig_im_size')) feeds.orig_im_size = new ort.Tensor('float32', [img.h, img.w], [2]);
@@ -856,21 +1177,33 @@ async function decodeBoxPrompt(decSession, decInfo, embeddings, box1024, img, mo
       const out = await decSession.run(feeds);
       const { name, tensor } = pickMaskOutput(out);
       const d = tensor.dims;
-      let mask, note = 'prompt=' + att.kind + ', output=' + name + ' [' + d.join(',') + ']';
-      if (d.length === 4 && d[2] === img.h && d[3] === img.w) {
+      let data = tensor.data, dims = d, pickedIdx = null, pickedIou = null;
+      if (sam2 && d.length === 4 && d[1] === 3 && out.iou_predictions) {
+        const ious = out.iou_predictions.data;
+        pickedIdx = 0;
+        for (let i = 1; i < 3; i++) if (ious[i] > ious[pickedIdx]) pickedIdx = i;
+        pickedIou = ious[pickedIdx];
+        const plane = d[2] * d[3];
+        data = tensor.data.subarray(pickedIdx * plane, (pickedIdx + 1) * plane);
+        dims = [1, 1, d[2], d[3]];
+      }
+      let mask, note = 'prompt=' + att.kind + ', output=' + name + ' [' + d.join(',') + ']' +
+        (pickedIdx != null ? ', sam2 mask #' + pickedIdx + ' iou=' + (+pickedIou).toFixed(2) : '');
+      if (dims.length === 4 && dims[2] === img.h && dims[3] === img.w) {
         // Full-res logits at original size (MobileSAM 'masks').
         mask = new Uint8Array(img.w * img.h);
         const plane = img.w * img.h;
-        const data = tensor.data.subarray(0, plane);
-        for (let i = 0; i < plane; i++) if (data[i] > 0) mask[i] = 1;
-      } else if (d.length === 4) {
-        mask = logitsToMask(tensor.data, d[3], d[2], img, mode);
-      } else if (d.length === 3) {
-        mask = logitsToMask(tensor.data, d[2], d[1], img, mode);
+        const planeData = data.subarray(0, plane);
+        for (let i = 0; i < plane; i++) if (planeData[i] > 0) mask[i] = 1;
+      } else if (dims.length === 4) {
+        mask = logitsToMask(data, dims[3], dims[2], img, mode, frame);
+      } else if (dims.length === 3) {
+        mask = logitsToMask(data, dims[2], dims[1], img, mode, frame);
       } else {
-        throw new Error('unhandled mask output shape [' + d.join(',') + ']');
+        throw new Error('unhandled mask output shape [' + dims.join(',') + ']');
       }
-      return { mask, note, iou: out.iou_predictions ? out.iou_predictions.data[0] : null };
+      const iou = pickedIou != null ? pickedIou : (out.iou_predictions ? out.iou_predictions.data[0] : null);
+      return { mask, note, iou };
     } catch (e) { lastErr = e; }
   }
   throw new Error('box-prompt decode failed for every prompt encoding tried: ' + describeError(lastErr));
@@ -879,13 +1212,16 @@ async function decodeBoxPrompt(decSession, decInfo, embeddings, box1024, img, mo
 // decodeMsPerBox, ioLog, notes}. The raw mask is the UNION over boxes,
 // before the opacity post-step (the toggle re-scores from this cache).
 async function runEncoderDecoder(model, img, boxes, sessions) {
-  const mode = model._mode || (model.id === 'efficientsam-ti' ? 'stretch' : 'longside');
+  const mode = model._mode || (model.preprocess && /stretch/i.test(model.preprocess.resize || '') ? 'stretch' : 'longside');
+  const frame = (model.input_size && model.input_size[0]) || 1024;
+  const isSam2 = !!model.sam2;
   const t0 = performance.now();
-  let embeddings, encodeNote = '';
+  let embFeeds, encodeNote = '';
   if (model.id === 'mobilesam') {
     // Registry recipe first: [H,W,3] RGB 0..255. Fallback (recorded):
     // NCHW normalised 1024, in case the loaded export differs.
     const { input, dims, w, h } = mobilesamEncodeInput(img.rgba, img.w, img.h);
+    let embeddings;
     try {
       const out = await sessions.encoder.run({ [sessions.encInfo.inputs[0]]: new ort.Tensor('float32', input, dims) });
       embeddings = out[sessions.encInfo.outputs[0]];
@@ -897,20 +1233,39 @@ async function runEncoderDecoder(model, img, boxes, sessions) {
       embeddings = out[sessions.encInfo.outputs[0]];
       encodeNote = 'FALLBACK NCHW normalised 1024 (registry HWC recipe failed — record this)';
     }
+    const embName = sessions.decInfo.inputs.includes('image_embeddings') ? 'image_embeddings' : sessions.decInfo.inputs[0];
+    embFeeds = { [embName]: embeddings };
+  } else if (isSam2) {
+    // SAM2 encoder returns THREE outputs; the decoder needs all of them
+    // (image_embed + high_res_feats_0/1). Names come from the live graph.
+    const { input } = samEncodeInput(img.rgba, img.w, img.h, mode, frame);
+    const out = await sessions.encoder.run({ [sessions.encInfo.inputs[0]]: new ort.Tensor('float32', input, [1, 3, frame, frame]) });
+    const want = model.encoder_outputs || ['image_embed', 'high_res_feats_0', 'high_res_feats_1'];
+    embFeeds = {};
+    const missing = [];
+    for (const n of want) {
+      if (out[n]) embFeeds[n] = out[n];
+      else missing.push(n);
+    }
+    if (missing.length) throw new Error('SAM2 encoder is missing outputs [' + missing.join(', ') + '] — graph outputs are [' + sessions.encInfo.outputs.join(', ') + ']');
+    encodeNote = 'SAM2 3-output encoder (' + want.join(' + ') + ')';
   } else {
-    const { input } = samEncodeInput(img.rgba, img.w, img.h, mode);
-    const out = await sessions.encoder.run({ [sessions.encInfo.inputs[0]]: new ort.Tensor('float32', input, [1, 3, 1024, 1024]) });
-    embeddings = out[sessions.encInfo.outputs[0]];
-    encodeNote = mode + ' NCHW ImageNet-normalised 1024';
+    const { input } = samEncodeInput(img.rgba, img.w, img.h, mode, frame);
+    const out = await sessions.encoder.run({ [sessions.encInfo.inputs[0]]: new ort.Tensor('float32', input, [1, 3, frame, frame]) });
+    const embeddings = out[sessions.encInfo.outputs[0]];
+    const embName = sessions.decInfo.inputs.includes('image_embeddings') ? 'image_embeddings' : sessions.decInfo.inputs[0];
+    embFeeds = { [embName]: embeddings };
+    encodeNote = mode + ' NCHW ImageNet-normalised ' + frame;
   }
   const encodeMs = Math.round(performance.now() - t0);
-  log(model.id + ' encode: ' + encodeMs + ' ms (' + encodeNote + '), embedding dims [' + embeddings.dims.join(',') + ']');
+  const embDims = Object.values(embFeeds).map(t => '[' + t.dims.join(',') + ']').join(' ');
+  log(model.id + ' encode: ' + encodeMs + ' ms (' + encodeNote + '), embedding dims ' + embDims);
   const rawMask = new Uint8Array(img.w * img.h);
   let decodeTotal = 0, notes = [];
   for (const box of boxes) {
-    const b1024 = boxTo1024(box, img, mode);
+    const b1024 = boxTo1024(box, img, mode, frame);
     const dt0 = performance.now();
-    const { mask, note, iou } = await decodeBoxPrompt(sessions.decoder, sessions.decInfo, embeddings, b1024, img, mode);
+    const { mask, note, iou } = await decodeBoxPrompt(sessions.decoder, sessions.decInfo, embFeeds, b1024, img, mode, frame, isSam2);
     decodeTotal += performance.now() - dt0;
     notes.push(note + (iou != null ? ', iou=' + (+iou).toFixed(2) : ''));
     for (let i = 0; i < rawMask.length; i++) if (mask[i]) rawMask[i] = 1;
@@ -964,7 +1319,32 @@ const YOLOSEG_CFG = {
     letterbox: 'top-left', scoreMin: 0.5, nmsIoU: 0.5, inputName: 'images',
     out0: 'output0', out1: 'output1',
   },
+  'fastsam-x': {
+    inputSize: 1024, protoSize: 256, coeffs: 32, classes: 1,
+    letterbox: 'top-left', scoreMin: 0.5, nmsIoU: 0.5, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
   'yolo11n-seg': {
+    inputSize: 640, protoSize: 160, coeffs: 32, classes: 80,
+    letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
+  'yolo11m-seg': {
+    inputSize: 640, protoSize: 160, coeffs: 32, classes: 80,
+    letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
+  'yolo11l-seg': {
+    inputSize: 640, protoSize: 160, coeffs: 32, classes: 80,
+    letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
+  'yolo11s-seg': {
+    inputSize: 640, protoSize: 160, coeffs: 32, classes: 80,
+    letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
+  'yolov8m-seg': {
     inputSize: 640, protoSize: 160, coeffs: 32, classes: 80,
     letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
     out0: 'output0', out1: 'output1',
@@ -988,29 +1368,44 @@ function yoloSegLetterbox(rgba, srcW, srcH, cfg) {
   }
   return { input, rect: { x: ox, y: oy, w, h, scale } };
 }
-async function runYoloSeg(model, img, session) {
+async function runYoloSeg(model, img, session, resolvedInputName) {
   const cfg = YOLOSEG_CFG[model.id];
+  const inputName = resolvedInputName || cfg.inputName;
   const t0 = performance.now();
   const { input, rect } = yoloSegLetterbox(img.rgba, img.w, img.h, cfg);
-  const out = await session.run({ [cfg.inputName]: new ort.Tensor('float32', input, [1, 3, cfg.inputSize, cfg.inputSize]) });
+  const out = await session.run({ [inputName]: new ort.Tensor('float32', input, [1, 3, cfg.inputSize, cfg.inputSize]) });
   const runMs = Math.round(performance.now() - t0);
+  // Derive the post-processing shape from the LIVE tensors, not the
+  // registry — a third-party export (e.g. YOLO11l-seg via mobilint) may
+  // differ. Loud log on any mismatch; the derived values win.
+  const t0d = out[cfg.out0].dims, t1d = out[cfg.out1].dims;
+  log(model.id + ' live outputs: ' + cfg.out0 + ' [' + t0d.join(',') + '], ' + cfg.out1 + ' [' + t1d.join(',') + '] (input "' + inputName + '")');
+  const eff = Object.assign({}, cfg);
+  if (t1d.length === 4) {
+    eff.coeffs = t1d[1]; eff.protoSize = t1d[2];
+    if (t1d[2] !== t1d[3]) log(model.id + ': prototypes are NOT square [' + t1d.join(',') + '] — mask assembly assumes square; results may be wrong.');
+  }
+  if (t0d.length === 3) eff.classes = t0d[1] - 4 - eff.coeffs;
+  if (eff.coeffs !== cfg.coeffs || eff.protoSize !== cfg.protoSize || eff.classes !== cfg.classes) {
+    log(model.id + ' CONFIG OVERRIDE from live graph: coeffs ' + cfg.coeffs + '->' + eff.coeffs + ', protoSize ' + cfg.protoSize + '->' + eff.protoSize + ', classes ' + cfg.classes + '->' + eff.classes + ' (registry was wrong for this export — record this).');
+  }
   const pred = out[cfg.out0].data, protos = out[cfg.out1].data;
-  const S = cfg.inputSize, P = cfg.protoSize, C = cfg.coeffs;
-  const N = pred.length / (4 + cfg.classes + C);
+  const S = eff.inputSize, P = eff.protoSize, C = eff.coeffs;
+  const N = pred.length / (4 + eff.classes + C);
   const cand = [];
   for (let i = 0; i < N; i++) {
     let score;
-    if (cfg.classes === 1) score = pred[4 * N + i]; // FastSAM: sigmoid already applied
+    if (eff.classes === 1) score = pred[4 * N + i]; // FastSAM: sigmoid already applied
     else {
       let best = -Infinity;
-      for (let c = 0; c < cfg.classes; c++) best = Math.max(best, pred[(4 + c) * N + i]);
+      for (let c = 0; c < eff.classes; c++) best = Math.max(best, pred[(4 + c) * N + i]);
       score = sigmoid(best);
     }
-    if (score > cfg.scoreMin) cand.push(i);
+    if (score > eff.scoreMin) cand.push(i);
   }
   cand.sort((a, b) => {
-    const sa = cfg.classes === 1 ? pred[4 * N + a] : sigmoid(Math.max.apply(null, Array.from({ length: cfg.classes }, (_, c) => pred[(4 + c) * N + a])));
-    const sb = cfg.classes === 1 ? pred[4 * N + b] : sigmoid(Math.max.apply(null, Array.from({ length: cfg.classes }, (_, c) => pred[(4 + c) * N + b])));
+    const sa = eff.classes === 1 ? pred[4 * N + a] : sigmoid(Math.max.apply(null, Array.from({ length: eff.classes }, (_, c) => pred[(4 + c) * N + a])));
+    const sb = eff.classes === 1 ? pred[4 * N + b] : sigmoid(Math.max.apply(null, Array.from({ length: eff.classes }, (_, c) => pred[(4 + c) * N + b])));
     return sb - sa;
   });
   const kept = [];
@@ -1018,15 +1413,15 @@ async function runYoloSeg(model, img, session) {
     const cx = pred[i], cy = pred[N + i], w = pred[2 * N + i], h = pred[3 * N + i];
     const box = { x: cx - w / 2, y: cy - h / 2, w, h }; // model space
     let dup = false;
-    for (const k of kept) if (boxIoU(box, k.boxModel) > cfg.nmsIoU) { dup = true; break; }
+    for (const k of kept) if (boxIoU(box, k.boxModel) > eff.nmsIoU) { dup = true; break; }
     if (dup) continue;
     const coeff = new Float32Array(C);
-    for (let c = 0; c < C; c++) coeff[c] = pred[(4 + cfg.classes + c) * N + i];
-    kept.push({ boxModel: box, score: cfg.classes === 1 ? pred[4 * N + i] : sigmoid(Math.max.apply(null, Array.from({ length: cfg.classes }, (_, c) => pred[(4 + c) * N + i]))), coeff });
+    for (let c = 0; c < C; c++) coeff[c] = pred[(4 + eff.classes + c) * N + i];
+    kept.push({ boxModel: box, score: eff.classes === 1 ? pred[4 * N + i] : sigmoid(Math.max.apply(null, Array.from({ length: eff.classes }, (_, c) => pred[(4 + c) * N + i]))), coeff });
     if (kept.length >= 100) break;
   }
-  log(model.id + ': ' + kept.length + ' instances (score>' + cfg.scoreMin + ', NMS ' + cfg.nmsIoU + '), run ' + runMs + ' ms');
-  return { instances: kept, protos, rect, runMs, cfg };
+  log(model.id + ': ' + kept.length + ' instances (score>' + eff.scoreMin + ', NMS ' + eff.nmsIoU + '), run ' + runMs + ' ms');
+  return { instances: kept, protos, rect, runMs, cfg: eff };
 }
 // Assemble a mask for one YOLO box from cached instances (in-app rule).
 // `applyOpacity`: true = run the opacity test on small pieces (in-app
@@ -1101,7 +1496,15 @@ async function loadYoloSeg(model) {
   const { session, provider } = await createSession(bytes, model.id);
   const info = inspectSession(session, model.id);
   state.ioLog[model.id] = { inputs: info.inputs, outputs: info.outputs, provider };
-  return { session, loadMs: Math.round(performance.now() - t0), heapBefore, provider, info };
+  // Verify the registry input name against the live graph (third-party
+  // exports may name it differently); fall back to inputs[0], loudly.
+  const cfg = YOLOSEG_CFG[model.id];
+  let resolvedInputName = cfg ? cfg.inputName : info.inputs[0];
+  if (cfg && !info.inputs.includes(cfg.inputName)) {
+    resolvedInputName = info.inputs[0];
+    log(model.id + ': registry input name "' + cfg.inputName + '" NOT in graph inputs [' + info.inputs.join(', ') + '] — using "' + resolvedInputName + '" for this run (record this).');
+  }
+  return { session, loadMs: Math.round(performance.now() - t0), heapBefore, provider, info, resolvedInputName };
 }
 
 // ---------------------------------------------------------------- custom-model slot
@@ -1206,8 +1609,9 @@ async function runCustom(model, img, boxes) {
     m._mode = mode;
     // Reuse the registry runner with a synthetic model id (the HWC
     // MobileSAM path is keyed on id 'mobilesam', so custom models take
-    // the NCHW path — correct for a SAM-style encoder).
-    const res = await runEncoderDecoder(Object.assign({}, m, { id: 'custom-' + model.id }), img, boxes, model.sessions);
+    // the NCHW path — correct for a SAM-style encoder). Pass input_size
+    // through so the frame (1024 vs 512) comes from the manifest.
+    const res = await runEncoderDecoder(Object.assign({}, m, { id: 'custom-' + model.id, input_size: manifest.input_size, preprocess: manifest.preprocess, sam2: !!manifest.sam2, encoder_outputs: manifest.encoder_outputs }), img, boxes, model.sessions);
     return res;
   }
   if (model.kind === 'yolo-seg') {
@@ -1226,7 +1630,7 @@ async function runCustom(model, img, boxes) {
   const mode = pre.resize === 'stretch' ? 'stretch' : 'longside';
   const norm = pre.normalize || '0..1';
   let input;
-  if (norm === 'imagenet') input = samEncodeInput(img.rgba, img.w, img.h, mode).input;
+  if (norm === 'imagenet') input = samEncodeInput(img.rgba, img.w, img.h, mode, S).input;
   else {
     // 0..1 letterbox/stretch, centred pad 114/255 like the YOLO family.
     const scale = mode === 'stretch' ? null : Math.min(S / img.w, S / img.h);
@@ -1254,7 +1658,7 @@ async function runCustom(model, img, boxes) {
     rawMask = new Uint8Array(img.w * img.h);
     for (let i = 0; i < rawMask.length; i++) if (tensor.data[i] > thresh) rawMask[i] = 1;
   } else if (d.length === 4) {
-    rawMask = logitsToMask(tensor.data, d[3], d[2], img, mode);
+    rawMask = logitsToMask(tensor.data, d[3], d[2], img, mode, S);
     if (thresh !== 0) { /* logitsToMask thresholds at 0; prob outputs are re-thresholded below */ }
   } else {
     throw new Error('custom single: unhandled mask output shape [' + d.join(',') + ']');
@@ -1371,7 +1775,7 @@ async function runBench() {
                                : await runEncoderDecoder(model, img, boxes, sessions);
             raw = { rawMask: r.rawMask }; encodeMs = r.encodeMs; decodeMsPerBox = r.decodeMsPerBox; notes = r.notes;
           } else if (model.kind === 'yolo-seg') {
-            const fs = isCustom ? await runCustom(model, img, boxes) : await runYoloSeg(model, img, sessions.session);
+            const fs = isCustom ? await runCustom(model, img, boxes) : await runYoloSeg(model, img, sessions.session, sessions.resolvedInputName);
             raw = { fs }; runMs = fs.runMs; encodeMs = fs.runMs; decodeMsPerBox = null; notes = fs.instances.length + ' instances';
           } else if (model.kind === 'single') {
             const r = await runCustom(model, img, boxes);
@@ -1432,12 +1836,15 @@ async function runBench() {
   }
 }
 function computeRanking() {
-  // Maximise coverage, leakage near zero, RAM as a hard gate.
-  // Rule (also in arena-README.md): a model that failed to load/run on
-  // every image, or crashed the tab (no rows at all), is OUT regardless of
-  // quality. Among the rest, models with mean leakage <= 5% rank above
-  // models with mean leakage > 5%; within each group, by mean coverage
-  // descending. Ties broken by smaller mean mask px (tighter masks).
+  // Maximise coverage, leakage near zero, RAM as a hard gate — the gate is
+  // now the DESKTOP bench environment (Phase 3: Kaleb dropped iOS support
+  // priority). Rule (also in arena-README.md): a model that failed to
+  // load/run on every image, or crashed the tab (no rows at all), is OUT
+  // regardless of quality. Among the rest, models with mean leakage <= 5%
+  // rank above models with mean leakage > 5%; within each group, by mean
+  // coverage descending. Ties broken by smaller mean mask px (tighter
+  // masks). Phone behaviour is recorded separately if tested but is no
+  // longer the gate.
   const byModel = {};
   for (const r of state.results) {
     if (r.status !== 'ok' || r.coverage == null) continue;
@@ -1465,7 +1872,7 @@ function renderRanking() {
   if (!agg.length) { el.textContent = 'No scored rows yet.'; return; }
   el.innerHTML = '';
   const h = document.createElement('p');
-  h.textContent = 'Ranking (mean coverage desc, leakage ≤ 5% group first; a model that crashes the tab is out regardless of quality):';
+  h.textContent = 'Ranking (mean coverage desc, leakage ≤ 5% group first; a model that crashes the tab or fails to load/run on the desktop bench is out regardless of quality. SAM2 and EdgeSAM-3x are bench-only — never the ship pick):';
   el.appendChild(h);
   const ol = document.createElement('ol');
   for (const a of agg) {
@@ -1505,7 +1912,7 @@ function exportJSON() {
     })),
     results: state.results,
     ranking: computeRanking(),
-    rankingRule: 'Mean coverage descending, with mean leakage <= 5% ranked above mean leakage > 5%. RAM is a hard gate: any model that crashes the tab (no rows) or fails to load/run is out regardless of quality. EdgeSAM-3x is bench-only (NTU S-Lab 1.0 non-commercial — do not ship).',
+    rankingRule: 'Mean coverage descending, with mean leakage <= 5% ranked above mean leakage > 5%. RAM is a hard gate on the DESKTOP bench environment: any model that crashes the tab (no rows) or fails to load/run is out regardless of quality; phone behaviour is recorded separately if tested but is no longer the gate. SAM2 (all sizes) and EdgeSAM-3x are bench-only (SAM2 dropped from the tool for crashing Kaleb\'s phone tab — do not ship without Kaleb explicitly re-accepting it; EdgeSAM-3x is NTU S-Lab 1.0 non-commercial — do not ship).',
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');

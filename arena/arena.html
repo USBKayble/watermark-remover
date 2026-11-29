@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Masking Model Arena — Watermark Remover bench harness</title>
-<meta name="description" content="Bench harness for watermark-masking models. Not part of the main tool. Compares MobileSAM, EfficientSAM-Ti, YOLO11n-seg, FastSAM-s and EdgeSAM-3x (bench-only) on the same images with the same YOLO26 boxes.">
+<meta name="description" content="Bench harness for watermark-masking models. Not part of the main tool. Compares 22 models — MobileSAM, EfficientSAM-Ti, YOLO11n-seg, FastSAM-s, EdgeSAM-3x (bench-only), EfficientViT-SAM family, FastSAM-x, EfficientSAM-S, RepViT-SAM, bigger YOLO-seg variants, SAM2 (bench-only) and SAM ViT-B — on the same images with the same YOLO26 boxes.">
 <link rel="stylesheet" href="arena.css">
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.27.0/dist/ort.webgpu.min.js"></script>
 </head>
@@ -14,7 +14,7 @@
   <p class="tagline">Bench harness for the watermark-remover masking models. Standalone — not part of the main tool's UI. Nothing here edits the main tool.</p>
   <p id="ort-badge">Checking onnxruntime-web…</p>
   <p id="heap-note"></p>
-  <p class="warn">EdgeSAM-3x is <strong>BENCH-ONLY</strong> (NTU S-Lab 1.0 non-commercial licence — do not ship). It appears in this harness for quality signal only.</p>
+  <p class="warn">EdgeSAM-3x and all four SAM2 sizes are <strong>BENCH-ONLY</strong> (EdgeSAM-3x: NTU S-Lab 1.0 non-commercial licence — do not ship; SAM2: dropped from the tool for crashing the phone tab — do not ship without Kaleb explicitly re-accepting it). They appear in this harness for quality signal only.</p>
 </header>
 
 <main>
@@ -42,7 +42,7 @@
 
   <section class="card" aria-labelledby="h-models">
     <h2 id="h-models">2 · Models</h2>
-    <p>Suggested bench order is the rank order (MobileSAM first, EdgeSAM-3x last). Sessions are released between models so peak memory is measured per model in isolation.</p>
+    <p>Suggested bench order is the rank order (MobileSAM first, SAM ViT-B last). Sessions are released between models so peak memory is measured per model in isolation. The big encoders (EfficientViT-SAM-XL1, SAM2 Large, SAM ViT-B) may take minutes per image on WASM — that is expected, not a failure.</p>
     <ul id="models"></ul>
     <label class="field-label" for="opacity-mode">Opacity test (block-max sampling, 75th percentile &lt; 0.75 — the in-app rule)</label>
     <select id="opacity-mode">
