@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Masking Model Arena — Watermark Remover bench harness</title>
+<meta name="description" content="Bench harness for watermark-masking models. Not part of the main tool. Compares MobileSAM, EfficientSAM-Ti, YOLO11n-seg, FastSAM-s and EdgeSAM-3x (bench-only) on the same images with the same YOLO26 boxes.">
+<link rel="stylesheet" href="arena.css">
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.27.0/dist/ort.webgpu.min.js"></script>
+</head>
+<body>
+<header>
+  <h1>Masking Model Arena</h1>
+  <p class="tagline">Bench harness for the watermark-remover masking models. Standalone — not part of the main tool's UI. Nothing here edits the main tool.</p>
+  <p id="ort-badge">Checking onnxruntime-web…</p>
+  <p id="heap-note"></p>
+  <p class="warn">EdgeSAM-3x is <strong>BENCH-ONLY</strong> (NTU S-Lab 1.0 non-commercial licence — do not ship). It appears in this harness for quality signal only.</p>
+</header>
+
+<main>
+  <section class="card" aria-labelledby="h-images">
+    <h2 id="h-images">1 · Test images</h2>
+    <p>Images are picked locally in this browser — the comic files are <strong>not</strong> on the public site and are never baked into this repo. Expected set (in bench order):</p>
+    <ol>
+      <li>Sample — generated in-app (1024×768, diagonal watermark alpha 0.45, opaque title/caption)</li>
+      <li>Comic — 894×1280, “@ba.annan” watermark</li>
+      <li>Comic 2× — 1788×2560 (same comic, 2× upscale)</li>
+      <li>Sample 4096 — 4096×3072 (same sample scene, 4×)</li>
+    </ol>
+    <div class="btn-row">
+      <button id="generate-sample" type="button">Generate sample image</button>
+      <label class="btn">Pick image files <input id="image-files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden></label>
+    </div>
+    <ul id="images"></ul>
+    <label class="field-label" for="yolo-threshold">YOLO26 confidence threshold <output id="yolo-threshold-v">0.50</output></label>
+    <input id="yolo-threshold" type="range" min="0.2" max="0.9" step="0.05" value="0.5">
+    <div class="btn-row">
+      <button id="detect-all" type="button">Run YOLO26 detect (once per image — boxes reused by all models)</button>
+    </div>
+    <p class="hint">After detection, check the per-image box picks: for comic images, confirm the watermark box and the “coins on blood?” must-not box. The must-not box defaults to the detected box whose score is closest to 0.82 (the confirmed false positive) — verify it visually before benching.</p>
+  </section>
+
+  <section class="card" aria-labelledby="h-models">
+    <h2 id="h-models">2 · Models</h2>
+    <p>Suggested bench order is the rank order (MobileSAM first, EdgeSAM-3x last). Sessions are released between models so peak memory is measured per model in isolation.</p>
+    <ul id="models"></ul>
+    <label class="field-label" for="opacity-mode">Opacity test (block-max sampling, 75th percentile &lt; 0.75 — the in-app rule)</label>
+    <select id="opacity-mode">
+      <option value="both" selected>Both — score every model × image with the test on AND off</option>
+      <option value="on">On only</option>
+      <option value="off">Off only</option>
+    </select>
+    <p class="hint">For FastSAM / YOLO-seg the test is applied per instance, exactly as in-app. For box-prompted encoder-decoder models it is applied per connected component of the raw mask (letters are separate components, as they are separate instances in FastSAM) — a post-step on the cached raw mask, so the toggle re-scores without re-running the decoder.</p>
+    <div class="btn-row">
+      <button id="run-bench" type="button" class="btn-primary">Run bench</button>
+      <button id="export-json" type="button">Export results JSON</button>
+      <button id="clear-results" type="button">Clear results</button>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="h-custom">
+    <h2 id="h-custom">3 · Custom-model slot (optional)</h2>
+    <p>Paste a manifest (schema in <a href="arena-README.md">arena-README.md</a>), then pick local weight files (they stay on-device) or give URLs. Graph I/O is validated against the manifest at load and <strong>fails loudly</strong> on mismatch — no silent wrong masks.</p>
+    <textarea id="custom-manifest" rows="12" spellcheck="false" placeholder='{"id": "custom-...", "kind": "encoder-decoder", ...}'></textarea>
+    <div class="btn-row">
+      <button id="manifest-example" type="button">Fill example manifest</button>
+      <label class="btn">Pick weight file(s) <input id="custom-files" type="file" accept=".onnx" multiple hidden></label>
+    </div>
+    <p class="hint">File matching: a filename containing “encoder” / “decoder” / “single” maps to that role; otherwise files are matched to the manifest's files list in order. URLs are the fallback when no local file is given for a role.</p>
+    <label class="field-label" for="custom-url-encoder">Encoder URL (optional)</label>
+    <input id="custom-url-encoder" type="url" placeholder="https://…/encoder.onnx">
+    <label class="field-label" for="custom-url-decoder">Decoder URL (optional)</label>
+    <input id="custom-url-decoder" type="url" placeholder="https://…/decoder.onnx">
+    <label class="field-label" for="custom-url-single">Single-model URL (optional, for kind yolo-seg / single)</label>
+    <input id="custom-url-single" type="url" placeholder="https://…/model.onnx">
+    <div class="btn-row">
+      <button id="load-custom" type="button">Load custom model</button>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="h-results">
+    <h2 id="h-results">4 · Results</h2>
+    <p id="result-count">0 row(s)</p>
+    <div id="ranking">No scored rows yet.</div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th><th>Image</th><th>Opacity</th><th>Coverage</th><th>Leakage</th>
+            <th>Mask px</th><th>GT wm px</th><th>Encode</th><th>Decode / box</th>
+            <th>Load</th><th>Peak heap</th><th>Provider</th><th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="results-body"></tbody>
+      </table>
+    </div>
+    <p class="hint">Coverage = % of ground-truth watermark pixels inside the mask. Leakage = % of mask pixels falling on must-not-mask text. Hover a row for its notes (prompt encoding used, instances selected/dropped, I/O findings). Full detail — YOLO boxes, GT definitions, I/O logs, ranking — is in the exported JSON.</p>
+  </section>
+
+  <section class="card" aria-labelledby="h-status">
+    <h2 id="h-status">Status / log</h2>
+    <p id="status" aria-live="polite">Idle.</p>
+    <pre id="log" aria-label="Log"></pre>
+  </section>
+</main>
+
+<footer>
+  <p>Bench harness only — see <a href="arena-README.md">arena-README.md</a> for the bench-run brief, ground-truth definitions and limits, and the URL-reachability record. Only use on images you own or have permission to edit.</p>
+</footer>
+
+<script src="arena.js"></script>
+</body>
+</html>

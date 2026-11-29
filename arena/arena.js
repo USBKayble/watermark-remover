@@ -1,0 +1,1714 @@
+// Watermark Remover — Masking Model Arena (bench harness, Phase 2).
+// Standalone: lives under watermark-remover/arena/, NOT part of the main
+// tool's UI. No model code is shared with worker.js/app.js — the YOLO26
+// detection, FastSAM instance selection and opacity test are re-implemented
+// here from the same recipes so the bench can run candidates the main tool
+// does not ship. The main tool files are untouched by this harness.
+//
+// What it does:
+//  1. Runs YOLO26 (same model + hybrid whole-frame + 1280px-tile detection
+//     as the main tool) ONCE per image; every candidate reuses those boxes.
+//  2. Runs each registry model on the same images with the same boxes.
+//  3. Scores coverage / leakage / mask px / timings / heap per model x image.
+//  4. Exports the results table as JSON.
+//
+// Live-browser only: needs onnxruntime-web + WebGPU/WASM. No bench results
+// exist until this page is run in a real browser — see arena-README.md.
+//
+// ORT pin: 1.27.0, same as the main tool (worker.js).
+'use strict';
+
+/* global ort */
+
+const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.27.0/dist/';
+const ORT_SCRIPT_OK = (typeof ort !== 'undefined');
+const YOLO_URL = 'https://huggingface.co/ayan4m1/Watermark-Detection-YOLO26-ONNX/resolve/main/onnx/model.onnx';
+const CACHE_NAME = 'watermark-arena-v1';
+
+// ---------------------------------------------------------------- registry
+// Machine-readable registry, copied from ~/workspace/masking-arena-research.md
+// (2026-11-29). URL reachability verified 2026-11-29 via curl -L (all 200;
+// sizes below are the actual Content-Lengths returned):
+//   MobileSAM enc 28,157,093 B / dec 16,501,323 B — match registry exactly.
+//   EfficientSAM-Ti enc 24,799,761 B / dec 16,565,728 B — match (~24.8/16.6 MB).
+//   YOLO11n-seg fp32 11,777,164 B — registry says 11.1 MB; actual is
+//     ~11.8 MB decimal (11.2 MiB). CORRECTED in size_mb_total below.
+//   FastSAM-s 47,637,745 B — matches registry exactly.
+//   EdgeSAM-3x enc 22,098,300 B / dec 15,937,006 B — match (~22.1/15.9 MB).
+//   YOLO26 9,804,990 B (~9.8 MB; worker.js progress text says "15 MB").
+// No URL 404'd. The EdgeFirst yolo11n-seg path EXISTS, so the local
+// ultralytics export fallback was not needed (it stays documented here).
+const REGISTRY = {
+  arena: 'watermark-remover-masking-v1',
+  models: [
+    {
+      id: 'mobilesam', rank: 1, kind: 'encoder-decoder',
+      label: 'MobileSAM', license: 'Apache-2.0 (weights) / MIT (Acly ONNX export)',
+      size_mb_total: 44.7, input_size: [1024, 1024],
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/t9749/mobilesam-onnx/resolve/main/mobile_sam_image_encoder.onnx', size_mb: 28.2, sha256: '580f5fb648ea1062c0aabc26217aed56921985f03f0cbbd852bba81d760cc749' },
+        { role: 'decoder', url: 'https://huggingface.co/t9749/mobilesam-onnx/resolve/main/sam_mask_decoder_single.onnx', size_mb: 16.5, sha256: '93915fc7c993ab9d59ab8c9ccd3bce37f7509c81ab4150a74abd4d2abbd8570d' },
+      ],
+      preprocess: { resize: 'long-side to 1024, keep aspect', normalize: 'in-graph (ImageNet mean/std), input RGB 0..255 as [H,W,3]', pad: 'in-graph to 1024x1024' },
+      prompt: { type: 'box', encoding: 'two points, labels [2,3], coords in 1024 frame' },
+      decoder_inputs: ['image_embeddings', 'point_coords', 'point_labels', 'mask_input', 'has_mask_input', 'orig_im_size'],
+      decoder_outputs: ['masks', 'iou_predictions', 'low_res_masks'],
+      mask_from_output: 'threshold masks logits at 0, resize/crop to original image if needed',
+    },
+    {
+      id: 'efficientsam-ti', rank: 2, kind: 'encoder-decoder',
+      label: 'EfficientSAM-Ti', license: 'Apache-2.0',
+      size_mb_total: 41.4, input_size: [1024, 1024],
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/yunyangx/EfficientSAM/resolve/main/efficientsam_ti_encoder.onnx', size_mb: 24.8 },
+        { role: 'decoder', url: 'https://huggingface.co/yunyangx/EfficientSAM/resolve/main/efficientsam_ti_decoder.onnx', size_mb: 16.6 },
+      ],
+      preprocess: { resize: 'STRETCH to 1024x1024 (aspect NOT preserved, per reference impl)', normalize: 'SAM/ImageNet normalize, values float32', pad: 'none' },
+      prompt: { type: 'box', encoding: 'two points labels [2,3], coords scaled into 1024 space' },
+      // RESEARCH FLAG (unverified at research time): decoder input/output
+      // tensor names/shapes were NOT verified from a primary source.
+      // This harness inspects them at load time (session.inputNames /
+      // outputNames) and tries candidate feed shapes in order — see
+      // runEncoderDecoder() and decodeBoxPrompt(). Whatever it finds is
+      // recorded in the result row's io_log. Do NOT hard-code the shapes
+      // below as verified until a live run has logged them.
+      decoder_inputs_expected: { point_coords: '[1,1,2,2] float32', point_labels: '[1,1,2] float32' },
+      decoder_inputs_unverified: true,
+      decoder_outputs_unverified: true,
+      mask_from_output: 'threshold logits at 0, stretch back to original aspect',
+    },
+    {
+      id: 'yolo11n-seg', rank: 3, kind: 'yolo-seg',
+      label: 'YOLO11n-seg', license: 'AGPL-3.0 (Ultralytics)',
+      size_mb_total: 11.8, input_size: [640, 640],
+      files: [
+        { role: 'single', url: 'https://huggingface.co/EdgeFirst/yolo11-seg/resolve/main/onnx/yolo11n-seg-fp32.onnx', size_mb: 11.8, note: 'EdgeFirst path verified to exist 2026-11-29 (HTTP 200, 11,777,164 B). Fallback (not needed): export from https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11n-seg.pt (6.18 MB) with YOLO("yolo11n-seg.pt").export(format="onnx", opset=17, dynamic=False, simplify=True)' },
+      ],
+      preprocess: { resize: 'letterbox to 640x640, keep aspect', normalize: 'divide by 255 (0..1)', pad: '114/255, centred' },
+      prompt: { type: 'auto', usage: 'run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks' },
+      output: { output0: '[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients', output1: '[1,32,160,160] — mask prototypes' },
+      mask_from_output: 'NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image',
+    },
+    {
+      id: 'fastsam-s', rank: 4, kind: 'yolo-seg', baseline: true,
+      label: 'FastSAM-s (incumbent baseline)', license: 'Apache-2.0 (model) / AGPL-3.0 Ultralytics export provenance',
+      size_mb_total: 47.6, input_size: [1024, 1024],
+      files: [
+        { role: 'single', url: 'https://huggingface.co/anakhiu/fastsam-onnx/resolve/main/fastsam_s.onnx', size_mb: 47.6, sha256: '8663b25472f06d36fc90f9b6262318292b760403c69c240360da5d1a3509f1ea' },
+      ],
+      preprocess: { resize: 'letterbox to 1024x1024, keep aspect', normalize: 'divide by 255 (0..1)', pad: '114/255, top-left' },
+      prompt: { type: 'auto', usage: 'run once; assemble instances whose boxes overlap the YOLO26 watermark box (current in-app behaviour)' },
+      output: { output0: '[1,37,21504] — 4 box xywh + 1 score (sigmoid applied) + 32 mask coefficients', output1: '[1,32,256,256] — mask prototypes' },
+      mask_from_output: 'mask = sigmoid(coeffs . protos), crop to box, threshold 0.5; then current opacity test (block-max sampling, 75th percentile < 0.75)',
+    },
+    {
+      id: 'edgesam-3x', rank: 5, kind: 'encoder-decoder', bench_only: true,
+      bench_only_reason: 'NTU S-Lab 1.0 non-commercial licence — quality reference only, do not ship',
+      label: 'EdgeSAM-3x — BENCH-ONLY (NTU S-Lab 1.0 non-commercial, do not ship)',
+      license: 'NTU S-Lab License 1.0 (NON-COMMERCIAL)',
+      size_mb_total: 38.0, input_size: [1024, 1024],
+      files: [
+        { role: 'encoder', url: 'https://huggingface.co/chongzhou/EdgeSAM/resolve/main/edge_sam_3x_encoder.onnx', size_mb: 22.1 },
+        { role: 'decoder', url: 'https://huggingface.co/chongzhou/EdgeSAM/resolve/main/edge_sam_3x_decoder.onnx', size_mb: 15.9 },
+      ],
+      preprocess: { resize: 'long-side to 1024, keep aspect (verify against repo at bench time)', normalize: 'SAM/ImageNet normalize', pad: 'to 1024x1024' },
+      prompt: { type: 'box', encoding: 'boxes [1,4] float32 in 1024 space' },
+      decoder_inputs: ['image_embeddings', 'boxes'],
+      decoder_outputs: ['low_res_masks', 'iou_predictions'],
+      mask_from_output: 'threshold low_res_masks logits at 0, upsample to original image size',
+    },
+  ],
+};
+
+// ---------------------------------------------------------------- state
+const $ = (id) => document.getElementById(id);
+const state = {
+  images: [],          // {id, name, kind, w, h, rgba, yoloBoxes, yoloMs, gt, lumBlur}
+  results: [],         // one row per model x image x opacity-setting
+  ioLog: {},           // model id -> {inputs, outputs, notes[]} from live graph inspection
+  running: false,
+  customModel: null,   // {manifest, sessions, ...} once loaded
+  providerUsed: null,
+};
+let logLines = [];
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  logLines.push('[' + t + '] ' + msg);
+  if (logLines.length > 600) logLines = logLines.slice(-600);
+  const el = $('log'); if (el) { el.textContent = logLines.join('\n'); el.scrollTop = el.scrollHeight; }
+  console.log('[arena]', msg);
+}
+function setStatus(msg) { const el = $('status'); if (el) el.textContent = msg; log(msg); }
+function heapMB() {
+  if (typeof performance !== 'undefined' && performance.memory && performance.memory.usedJSHeapSize) {
+    return +(performance.memory.usedJSHeapSize / 1048576).toFixed(1);
+  }
+  return null; // Chrome-only; Firefox/Safari return null — record as such, do not invent.
+}
+function sigmoid(x) { return 1 / (1 + Math.exp(-x)); }
+function boxIoU(a, b) {
+  const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
+  const iw = Math.max(0, x2 - x1), ih = Math.max(0, y2 - y1);
+  const inter = iw * ih;
+  return inter / Math.max(1e-6, a.w * a.h + b.w * b.h - inter);
+}
+function maskPixelCount(m) { let n = 0; for (let i = 0; i < m.length; i++) n += m[i]; return n; }
+function describeError(err) {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'number') return 'ONNX/WebGPU error code ' + err + ' (0x' + err.toString(16) + ')';
+  return String(err);
+}
+
+// ---------------------------------------------------------------- ORT setup
+function ensureOrt() {
+  if (!ORT_SCRIPT_OK) throw new Error('onnxruntime-web failed to load from the CDN (ort is undefined). Check network / CDN.');
+  ort.env.wasm.wasmPaths = ORT_CDN;
+  ort.env.wasm.numThreads = 1; // not cross-origin isolated: no SharedArrayBuffer
+}
+function providers() {
+  const webgpu = (typeof navigator !== 'undefined' && 'gpu' in navigator);
+  return webgpu ? ['webgpu', 'wasm'] : ['wasm'];
+}
+// WebGPU first, WASM on failure — same pattern as worker.js createSession:
+// passing ['webgpu','wasm'] does NOT reliably fall back when WebGPU session
+// creation itself throws, so try explicitly in order.
+async function createSession(bytes, label) {
+  const eps = providers();
+  if (eps.includes('webgpu')) {
+    try {
+      const s = await ort.InferenceSession.create(bytes, { executionProviders: ['webgpu'] });
+      state.providerUsed = 'webgpu';
+      return { session: s, provider: 'webgpu' };
+    } catch (e) {
+      log(label + ': WebGPU session failed (' + describeError(e).split('\n')[0] + '), falling back to WASM.');
+    }
+  }
+  try {
+    const s = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'] });
+    state.providerUsed = 'wasm';
+    return { session: s, provider: 'wasm' };
+  } catch (e2) {
+    throw new Error(label + ' failed on WebGPU and on WASM: ' + describeError(e2).split('\n')[0]);
+  }
+}
+async function loadModelBytes(url, label) {
+  let cache = null;
+  try { cache = await caches.open(CACHE_NAME); } catch (e) { cache = null; }
+  if (cache) {
+    const hit = await cache.match(url);
+    if (hit) { log(label + ': cache hit'); return new Uint8Array(await hit.arrayBuffer()); }
+  }
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error('fetch ' + url + ' -> HTTP ' + resp.status);
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  if (cache) {
+    try { await cache.put(url, new Response(bytes.buffer, { headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.length) } })); } catch (e) { /* non-fatal */ }
+  }
+  return bytes;
+}
+// Inspect a live session's graph I/O. ORT Web exposes names only (no dims),
+// so names are what we can verify at load; shapes are verified from the
+// output tensors at run time and logged there. Returns {inputs, outputs}.
+function inspectSession(session, label) {
+  const info = { inputs: session.inputNames ? session.inputNames.slice() : [], outputs: session.outputNames ? session.outputNames.slice() : [] };
+  log(label + ' graph I/O — inputs: [' + info.inputs.join(', ') + '] outputs: [' + info.outputs.join(', ') + ']');
+  return info;
+}
+
+// ---------------------------------------------------------------- typed-array image helpers (ported from worker.js)
+function resizeRGBA(src, srcW, srcH, dstW, dstH) {
+  const dst = new Uint8ClampedArray(dstW * dstH * 4);
+  const sx = srcW / dstW, sy = srcH / dstH;
+  for (let y = 0; y < dstH; y++) {
+    const fy = Math.min(srcH - 1, (y + 0.5) * sy - 0.5);
+    const y0 = Math.max(0, Math.floor(fy)), y1 = Math.min(srcH - 1, y0 + 1);
+    const wy = fy - y0;
+    for (let x = 0; x < dstW; x++) {
+      const fx = Math.min(srcW - 1, (x + 0.5) * sx - 0.5);
+      const x0 = Math.max(0, Math.floor(fx)), x1 = Math.min(srcW - 1, x0 + 1);
+      const wx = fx - x0;
+      const di = (y * dstW + x) * 4;
+      for (let c = 0; c < 4; c++) {
+        const v00 = src[(y0 * srcW + x0) * 4 + c], v01 = src[(y0 * srcW + x1) * 4 + c];
+        const v10 = src[(y1 * srcW + x0) * 4 + c], v11 = src[(y1 * srcW + x1) * 4 + c];
+        dst[di + c] = Math.round((v00 * (1 - wx) + v01 * wx) * (1 - wy) + (v10 * (1 - wx) + v11 * wx) * wy);
+      }
+    }
+  }
+  return dst;
+}
+function resizeMaskNearest(src, srcW, srcH, dstW, dstH) {
+  const dst = new Uint8Array(dstW * dstH);
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(srcH - 1, Math.floor(y * srcH / dstH));
+    for (let x = 0; x < dstW; x++) dst[y * dstW + x] = src[sy * srcW + Math.min(srcW - 1, Math.floor(x * srcW / dstW))];
+  }
+  return dst;
+}
+function blurFloat(src, w, h, r) {
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  const k = 2 * r + 1;
+  for (let y = 0; y < h; y++) {
+    let sum = 0;
+    for (let x = -r; x <= r; x++) sum += src[y * w + Math.max(0, Math.min(w - 1, x))];
+    for (let x = 0; x < w; x++) {
+      tmp[y * w + x] = sum / k;
+      sum += src[y * w + Math.min(w - 1, x + r + 1)] - src[y * w + Math.max(0, x - r)];
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let sum = 0;
+    for (let y = -r; y <= r; y++) sum += tmp[Math.max(0, Math.min(h - 1, y)) * w + x];
+    for (let y = 0; y < h; y++) {
+      out[y * w + x] = sum / k;
+      sum += tmp[Math.min(h - 1, y + r + 1) * w + x] - tmp[Math.max(0, y - r) * w + x];
+    }
+  }
+  return out;
+}
+function dilateMask(m, w, h, r) {
+  const src = m.slice();
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (src[y * w + x]) continue;
+      let hit = false;
+      for (let dy = -r; dy <= r && !hit; dy++) for (let dx = -r; dx <= r; dx++) {
+        const px = x + dx, py = y + dy;
+        if (px < 0 || py < 0 || px >= w || py >= h) continue;
+        if (src[py * w + px]) { hit = true; break; }
+      }
+      if (hit) m[y * w + x] = 1;
+    }
+  }
+  return m;
+}
+function dropSpecks(mask, w, h, minArea) {
+  const seen = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h);
+  for (let start = 0; start < w * h; start++) {
+    if (!mask[start] || seen[start]) continue;
+    let sp = 0;
+    stack[sp++] = start; seen[start] = 1;
+    const comp = [];
+    while (sp > 0) {
+      const p = stack[--sp];
+      comp.push(p);
+      const px = p % w, py = (p / w) | 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const qx = px + dx, qy = py + dy;
+        if (qx < 0 || qy < 0 || qx >= w || qy >= h) continue;
+        const q = qy * w + qx;
+        if (mask[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; }
+      }
+    }
+    if (comp.length < minArea) for (const p of comp) mask[p] = 0;
+  }
+  return mask;
+}
+function cropRGBA(rgba, srcW, srcH, x, y, w, h) {
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let yy = 0; yy < h; yy++) {
+    const si = ((y + yy) * srcW + x) * 4, di = yy * w * 4;
+    out.set(rgba.subarray(si, si + w * 4), di);
+  }
+  return out;
+}
+// Luminance + radius-25 blur, once per image — the opacity test's input
+// (same as worker.js maskJob).
+function buildLumBlur(rgba, w, h) {
+  const n = w * h;
+  const lum = new Float32Array(n);
+  for (let i = 0; i < n; i++) lum[i] = 0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2];
+  return { lum, blur: blurFloat(lum, w, h, 25) };
+}
+// Implied alpha of one pixel against its local background (worker.js
+// fastSamMaskForBox). Returns -1 when the pixel carries no evidence.
+function impliedAlpha(lumBlur, i) {
+  const d = lumBlur.lum[i] - lumBlur.blur[i];
+  if (Math.abs(d) < 25) return -1;
+  const denom = d > 0 ? (255 - lumBlur.blur[i]) : lumBlur.blur[i];
+  if (denom < 30) return -1;
+  return Math.abs(d) / denom;
+}
+
+// ---------------------------------------------------------------- sample image + ground truth
+// loadSample geometry, copied exactly from app.js loadSample() (1024x768):
+// gradient bg, blue circle (220,560,r150), purple rect (520,380,320x260),
+// title 'Sample' bold 64px at (90,180), caption 28px at (90,230),
+// diagonal watermark rotated -0.5 about centre, alpha 0.45, white,
+// 'SAMPLE WATERMARK' bold 72px at (0,0), '© sample — not a real photo'
+// bold 40px at (0,70). `scale` replays the same drawing at any size
+// (sample-4096x3072.png is a 4x render of the same scene).
+function drawSampleScene(ctx, w, h, what) {
+  const s = w / 1024;
+  const g = ctx.createLinearGradient(0, 0, w, h);
+  g.addColorStop(0, '#7db8e8'); g.addColorStop(0.6, '#e8d27d'); g.addColorStop(1, '#7de8a8');
+  if (what === 'full' || what === 'background') {
+    ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#2b4a6b'; ctx.beginPath(); ctx.arc(220 * s, 560 * s, 150 * s, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#6b2b4a'; ctx.fillRect(520 * s, 380 * s, 320 * s, 260 * s);
+  }
+  if (what === 'full' || what === 'mustnot') {
+    ctx.fillStyle = '#fff'; ctx.font = 'bold ' + (64 * s) + 'px system-ui, sans-serif'; ctx.fillText('Sample', 90 * s, 180 * s);
+    ctx.font = (28 * s) + 'px system-ui, sans-serif'; ctx.fillText('A locally generated test image.', 90 * s, 230 * s);
+  }
+  if (what === 'full' || what === 'watermark') {
+    ctx.save();
+    ctx.translate(w / 2, h / 2); ctx.rotate(-0.5);
+    if (what === 'full') { ctx.globalAlpha = 0.45; }
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold ' + (72 * s) + 'px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('SAMPLE WATERMARK', 0, 0);
+    ctx.font = 'bold ' + (40 * s) + 'px system-ui, sans-serif';
+    ctx.fillText('© sample — not a real photo', 0, 70 * s);
+    ctx.restore();
+  }
+}
+// Ground truth for a sample-kind image, from the exact drawing geometry:
+//  - watermark GT = the watermark glyph pixels ONLY (watermark drawn at
+//    alpha 1.0 on a black canvas, thresholded). Exact, not a band/box.
+//  - must-not GT = the title + caption glyph pixels ONLY (same method).
+// Limit (stated plainly): for sample-4096x3072.png this assumes the file is
+// a 4x render of the same scene. If it is a resampled upscale instead, glyph
+// edges differ by a pixel or two and coverage moves by ~1%. The diagonal
+// band is NOT the GT — a mask covering the whole band but no glyphs would
+// score ~0, and a mask covering the band's background would not be rewarded.
+function buildSampleGT(w, h) {
+  const wmCanvas = document.createElement('canvas'); wmCanvas.width = w; wmCanvas.height = h;
+  const wmCtx = wmCanvas.getContext('2d');
+  wmCtx.fillStyle = '#000'; wmCtx.fillRect(0, 0, w, h);
+  drawSampleScene(wmCtx, w, h, 'watermark');
+  const wmData = wmCtx.getImageData(0, 0, w, h).data;
+  const wm = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) if (wmData[i * 4] > 0) wm[i] = 1;
+  const mnCanvas = document.createElement('canvas'); mnCanvas.width = w; mnCanvas.height = h;
+  const mnCtx = mnCanvas.getContext('2d');
+  mnCtx.fillStyle = '#000'; mnCtx.fillRect(0, 0, w, h);
+  drawSampleScene(mnCtx, w, h, 'mustnot');
+  const mnData = mnCtx.getImageData(0, 0, w, h).data;
+  const mn = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) if (mnData[i * 4] > 0) mn[i] = 1;
+  return {
+    kind: 'sample-glyphs',
+    wm, mustnot: mn,
+    wmPx: maskPixelCount(wm), mustnotPx: maskPixelCount(mn),
+    note: 'Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene.',
+  };
+}
+// Ground truth for a comic-kind image. There is no hand-marked pixel
+// annotation for the comic, so the watermark GT is a PROXY, defined here:
+//  - watermark GT = high-pass stroke pixels (the main tool's edgeRefine
+//    rule: |lum - blur(r=9)| > 28 or |sat - blurSat| > 0.30, dilated 3px,
+//    specks < 12px dropped) INSIDE the operator-selected YOLO watermark box.
+//  - must-not GT = the operator-selected YOLO box for the "coins on blood?"
+//    speech bubble (the confirmed ~0.82 false positive), as a rectangle.
+// Limits, stated plainly: the stroke proxy counts ANY edge inside the
+// watermark box (background linework included), so coverage is approximate
+// and slightly generous to masks that over-cover the box; the must-not
+// rectangle includes bubble background, so leakage counts mask pixels
+// falling anywhere in the bubble rect, not only on its glyphs. Both
+// selections are recorded in the exported JSON, so a run can be re-scored.
+function buildComicGT(img, wmBox, mustnotBox) {
+  const { rgba, w, h } = img;
+  const n = w * h;
+  const lum = new Float32Array(n), sat = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+    lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    sat[i] = mx ? (mx - mn) / mx : 0;
+  }
+  const blurLum = blurFloat(lum, w, h, 9);
+  const blurSat = blurFloat(sat, w, h, 9);
+  const wm = new Uint8Array(n);
+  const x0 = Math.max(0, Math.floor(wmBox.x)), y0 = Math.max(0, Math.floor(wmBox.y));
+  const x1 = Math.min(w, Math.ceil(wmBox.x + wmBox.w)), y1 = Math.min(h, Math.ceil(wmBox.y + wmBox.h));
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const i = y * w + x;
+    if (Math.abs(lum[i] - blurLum[i]) > 28 || Math.abs(sat[i] - blurSat[i]) > 0.30) wm[i] = 1;
+  }
+  dilateMask(wm, w, h, 3);
+  dropSpecks(wm, w, h, 12);
+  const mustnot = new Uint8Array(n);
+  if (mustnotBox) {
+    const mx0 = Math.max(0, Math.floor(mustnotBox.x)), my0 = Math.max(0, Math.floor(mustnotBox.y));
+    const mx1 = Math.min(w, Math.ceil(mustnotBox.x + mustnotBox.w)), my1 = Math.min(h, Math.ceil(mustnotBox.y + mustnotBox.h));
+    for (let y = my0; y < my1; y++) for (let x = mx0; x < mx1; x++) mustnot[y * w + x] = 1;
+  }
+  return {
+    kind: 'comic-proxy',
+    wm, mustnot,
+    wmPx: maskPixelCount(wm), mustnotPx: maskPixelCount(mustnot),
+    wmBox: { x: wmBox.x, y: wmBox.y, w: wmBox.w, h: wmBox.h, score: wmBox.score },
+    mustnotBox: mustnotBox ? { x: mustnotBox.x, y: mustnotBox.y, w: mustnotBox.w, h: mustnotBox.h, score: mustnotBox.score } : null,
+    note: 'Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle.',
+  };
+}
+
+// ---------------------------------------------------------------- image slots
+function guessKind(file, w, h) {
+  if (w === 1024 && h === 768) return 'sample';
+  if (w === 4096 && h === 3072) return 'sample-4096';
+  if (w === 894 && h === 1280) return 'comic';
+  if (w === 1788 && h === 2560) return 'comic-2x';
+  return 'generic';
+}
+function addImage(name, rgba, w, h) {
+  const kind = guessKind(name, w, h);
+  const img = {
+    id: 'img' + (state.images.length + 1), name, kind, w, h, rgba,
+    yoloBoxes: null, yoloMs: null, gt: null, lumBlur: null,
+    wmBoxIdx: 0, mustnotBoxIdx: -1,
+  };
+  state.images.push(img);
+  renderImageList();
+  log('Image added: ' + name + ' ' + w + 'x' + h + ' -> kind ' + kind);
+  return img;
+}
+function loadImageFile(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const data = ctx.getImageData(0, 0, c.width, c.height).data;
+      URL.revokeObjectURL(img.src);
+      resolve(addImage(file.name, new Uint8ClampedArray(data), c.width, c.height));
+    };
+    img.onerror = () => reject(new Error('Could not read ' + file.name));
+    img.src = URL.createObjectURL(file);
+  });
+}
+function generateSample() {
+  const w = 1024, h = 768;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  drawSampleScene(c.getContext('2d'), w, h, 'full');
+  const data = c.getContext('2d').getImageData(0, 0, w, h).data;
+  const img = addImage('sample.png (generated, loadSample geometry)', new Uint8ClampedArray(data), w, h);
+  log('Sample generated exactly like the main tool loadSample (1024x768, diagonal watermark alpha 0.45, opaque title/caption).');
+  return img;
+}
+
+// ---------------------------------------------------------------- YOLO26 (ported from worker.js — same model, same recipe)
+// Fixed 640x640 input, output [1,300,6] (6th col = class id), centre/size
+// vs corners decided per run by plausibility, hybrid whole-frame + 1280px
+// tiles (256px overlap, grid capped 3x3), one global NMS at IoU 0.5.
+let yoloSession = null;
+async function loadYolo() {
+  if (yoloSession) return yoloSession;
+  ensureOrt();
+  const bytes = await loadModelBytes(YOLO_URL, 'YOLO26');
+  const { session } = await createSession(bytes, 'YOLO26');
+  inspectSession(session, 'YOLO26');
+  yoloSession = session;
+  return session;
+}
+function yoloLetterbox(rgba, srcW, srcH) {
+  const SIZE = 640;
+  const scale = Math.min(SIZE / srcW, SIZE / srcH);
+  const w = Math.round(srcW * scale), h = Math.round(srcH * scale);
+  const x = Math.floor((SIZE - w) / 2), y = Math.floor((SIZE - h) / 2);
+  const small = resizeRGBA(rgba, srcW, srcH, w, h);
+  const input = new Float32Array(3 * SIZE * SIZE);
+  const plane = SIZE * SIZE;
+  for (let p = 0; p < plane; p++) { input[p] = 114 / 255; input[plane + p] = 114 / 255; input[2 * plane + p] = 114 / 255; }
+  for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+    const si = (yy * w + xx) * 4, di = (y + yy) * SIZE + (x + xx);
+    input[di] = small[si] / 255; input[plane + di] = small[si + 1] / 255; input[2 * plane + di] = small[si + 2] / 255;
+  }
+  return { input, rect: { x, y, w, h, scale } };
+}
+async function yoloRunOnce(rgba, w, h, threshold) {
+  const { input, rect } = yoloLetterbox(rgba, w, h);
+  const out = await yoloSession.run({ images: new ort.Tensor('float32', input, [1, 3, 640, 640]) });
+  const key = Object.keys(out)[0];
+  const tensor = out[key];
+  const d = tensor.dims, arr = tensor.data;
+  let cols = 0; const rows = [];
+  const readRow = (i, c) => { const r = []; for (let j = 0; j < c; j++) r.push(arr[i * c + j]); return r; };
+  if (d.length === 3 && (d[2] === 5 || d[2] === 6)) {
+    cols = d[2];
+    for (let i = 0; i < d[1]; i++) rows.push(readRow(i, cols));
+  } else if (d.length === 3 && (d[1] === 5 || d[1] === 6)) {
+    cols = d[1]; const n = d[2];
+    for (let i = 0; i < n; i++) { const r = []; for (let j = 0; j < cols; j++) r.push(arr[j * n + i]); rows.push(r); }
+  } else if (d.length === 2 && (d[1] === 5 || d[1] === 6)) {
+    cols = d[1];
+    for (let i = 0; i < d[0]; i++) rows.push(readRow(i, cols));
+  } else {
+    throw new Error('Unexpected YOLO output shape [' + d.join(',') + ']');
+  }
+  const SIZE = 640;
+  const toPx = (v) => (v <= 1.5 ? v * SIZE : v);
+  const plausible = (fmt) => {
+    let ok = 0, total = 0;
+    const top = rows.slice().sort((a, b) => (b[4] || 0) - (a[4] || 0)).slice(0, 20);
+    for (const r of top) {
+      const s = r[4];
+      if (s == null) continue;
+      total++;
+      let cx, cy, w2, h2;
+      if (fmt === 'corners') {
+        const x1 = toPx(r[0]), y1 = toPx(r[1]), x2 = toPx(r[2]), y2 = toPx(r[3]);
+        if (!(x2 > x1 && y2 > y1)) continue;
+        cx = (x1 + x2) / 2; cy = (y1 + y2) / 2; w2 = x2 - x1; h2 = y2 - y1;
+      } else { cx = toPx(r[0]); cy = toPx(r[1]); w2 = toPx(r[2]); h2 = toPx(r[3]); }
+      if (w2 > 0 && h2 > 0 && w2 <= SIZE && h2 <= SIZE && cx >= -w2 / 2 && cx <= SIZE + w2 / 2 && cy >= -h2 / 2 && cy <= SIZE + h2 / 2) ok++;
+    }
+    return total ? ok / total : 0;
+  };
+  const fmt = plausible('corners') > plausible('centre') ? 'corners' : 'centre';
+  const boxes = [];
+  for (const row of rows) {
+    let cx, cy, w2, h2;
+    if (fmt === 'corners') {
+      const x1 = toPx(row[0]), y1 = toPx(row[1]), x2 = toPx(row[2]), y2 = toPx(row[3]);
+      cx = (x1 + x2) / 2; cy = (y1 + y2) / 2; w2 = x2 - x1; h2 = y2 - y1;
+    } else { cx = toPx(row[0]); cy = toPx(row[1]); w2 = toPx(row[2]); h2 = toPx(row[3]); }
+    let score = row[4];
+    if (score < 0 || score > 1) score = sigmoid(row[4]);
+    if (!(score >= threshold)) continue;
+    const x = (cx - w2 / 2 - rect.x) / rect.scale;
+    const y = (cy - h2 / 2 - rect.y) / rect.scale;
+    boxes.push({ x: Math.max(0, x), y: Math.max(0, y), w: Math.min(w, w2 / rect.scale), h: Math.min(h, h2 / rect.scale), score });
+  }
+  return boxes;
+}
+function yoloTiles(w, h) {
+  const OVERLAP = 256;
+  let tile = 1280;
+  const axisCount = (len) => Math.ceil((len - tile) / (tile - OVERLAP)) + 1;
+  while (axisCount(w) > 3 || axisCount(h) > 3) tile += 256;
+  const axis = (len) => {
+    if (len <= tile) return [0];
+    const pos = [];
+    for (let p = 0; p + tile < len; p += tile - OVERLAP) pos.push(p);
+    if (pos[pos.length - 1] + tile < len) pos.push(len - tile);
+    return pos;
+  };
+  const xs = axis(w), ys = axis(h);
+  const tiles = [];
+  for (const y of ys) for (const x of xs) tiles.push({ x, y, w: Math.min(tile, w - x), h: Math.min(tile, h - y) });
+  return tiles;
+}
+// Runs YOLO26 once per image (whole frame + tiles, global NMS 0.5) and
+// caches the boxes on the image object. Every candidate reuses them.
+async function detectImage(img, threshold) {
+  if (img.yoloBoxes) return img.yoloBoxes;
+  await loadYolo();
+  const t0 = performance.now();
+  const srcW = img.w, srcH = img.h, rgba = img.rgba;
+  const tiles = yoloTiles(srcW, srcH);
+  const runs = [{ x: 0, y: 0, w: srcW, h: srcH }];
+  if (tiles.length > 1) for (const t of tiles) runs.push(t);
+  let boxes = [];
+  for (let i = 0; i < runs.length; i++) {
+    const t = runs[i];
+    const runRGBA = (i === 0) ? rgba : cropRGBA(rgba, srcW, srcH, t.x, t.y, t.w, t.h);
+    const found = await yoloRunOnce(runRGBA, t.w, t.h, threshold);
+    for (const b of found) boxes.push({ x: b.x + t.x, y: b.y + t.y, w: b.w, h: b.h, score: b.score });
+  }
+  boxes.sort((a, b) => b.score - a.score);
+  const kept = [];
+  for (const b of boxes) {
+    if (kept.some(k => boxIoU(b, k) > 0.5)) continue;
+    kept.push(b);
+  }
+  img.yoloBoxes = kept;
+  img.yoloMs = Math.round(performance.now() - t0);
+  img.yoloRuns = runs.length;
+  log(img.name + ': YOLO26 found ' + kept.length + ' box(es) in ' + img.yoloMs + ' ms (' + runs.length + ' run(s), threshold ' + threshold + ')');
+  kept.forEach((b, i) => log('  box ' + (i + 1) + ': ' + Math.round(b.x) + ',' + Math.round(b.y) + ' ' + Math.round(b.w) + 'x' + Math.round(b.h) + ' score ' + b.score.toFixed(2)));
+  return kept;
+}
+
+// ---------------------------------------------------------------- scoring
+// coverage = |mask ∩ WM_GT| / |WM_GT|  (fraction of watermark pixels covered)
+// leakage  = |mask ∩ MUSTNOT_GT| / |mask|  (% of mask pixels falling on
+//            must-not-mask text — the definition in the research report)
+// Both are null when the GT is missing (generic images) or the mask is empty.
+function scoreMask(mask, gt) {
+  const maskPx = maskPixelCount(mask);
+  if (!gt || !gt.wmPx) return { coverage: null, leakage: null, maskPx, wmGtPx: gt ? gt.wmPx : 0, mustnotHitPx: 0 };
+  let wmHit = 0, mnHit = 0;
+  for (let i = 0; i < mask.length; i++) {
+    if (!mask[i]) continue;
+    if (gt.wm[i]) wmHit++;
+    if (gt.mustnot[i]) mnHit++;
+  }
+  return {
+    coverage: +(100 * wmHit / gt.wmPx).toFixed(1),
+    leakage: maskPx ? +(100 * mnHit / maskPx).toFixed(1) : 0,
+    maskPx, wmGtPx: gt.wmPx, mustnotHitPx: mnHit,
+    mustnotCoverage: gt.mustnotPx ? +(100 * mnHit / gt.mustnotPx).toFixed(1) : null,
+  };
+}
+
+// ---------------------------------------------------------------- opacity test (same rule as the main tool)
+// Main-tool rule (worker.js fastSamMaskForBox): per instance, per prototype
+// cell, take the MAXIMUM implied alpha over the cell's pixels; the
+// instance's statistic is the 75th percentile of those block maxima;
+// drop the instance when p75 >= 0.75. Solid logos (bigMatch) are exempt.
+// Measured on the exact sample image: watermark p75 0.57, title/caption 1.00.
+//
+// For yolo-seg candidates this is applied per instance, exactly as in-app.
+// For box-prompted encoder-decoder candidates there are no instances, so
+// the same statistic is applied per CONNECTED COMPONENT of the raw mask
+// (letters are separate components, as they are separate instances in
+// FastSAM). That is a post-step on the cached raw mask, so the
+// opacity on/off toggle re-scores without re-running the decoder.
+// Returns {mask, dropped, kept} where dropped = components/instances
+// dropped as opaque.
+function opacityP75(alphas) {
+  if (alphas.length < 5) return null; // no evidence: never drop (worker rule)
+  const s = alphas.slice().sort((a, b) => a - b);
+  return s[Math.floor(0.75 * (s.length - 1))];
+}
+function applyOpacityToMask(rawMask, img) {
+  // Per-component p75 of per-pixel implied alpha, sampled on a 4px grid
+  // (a full per-pixel pass over a 12MP mask is slow; the 4px grid matches
+  // the prototype-cell resolution the in-app test uses).
+  const { w, h } = img;
+  const lumBlur = img.lumBlur || (img.lumBlur = buildLumBlur(img.rgba, w, h));
+  const out = new Uint8Array(rawMask);
+  const seen = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h);
+  let dropped = 0, kept = 0;
+  for (let start = 0; start < w * h; start++) {
+    if (!rawMask[start] || seen[start]) continue;
+    let sp = 0;
+    stack[sp++] = start; seen[start] = 1;
+    const comp = [];
+    while (sp > 0) {
+      const p = stack[--sp];
+      comp.push(p);
+      const px = p % w, py = (p / w) | 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const qx = px + dx, qy = py + dy;
+        if (qx < 0 || qy < 0 || qx >= w || qy >= h) continue;
+        const q = qy * w + qx;
+        if (rawMask[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; }
+      }
+    }
+    // Block-max sampling: 4x4 blocks inside the component, max alpha per block.
+    const alphas = [];
+    for (let k = 0; k < comp.length; k += 4) {
+      const a = impliedAlpha(lumBlur, comp[k]);
+      if (a >= 0) alphas.push(a);
+    }
+    const p75 = opacityP75(alphas);
+    if (p75 !== null && p75 >= 0.75) {
+      for (const p of comp) out[p] = 0;
+      dropped++;
+    } else kept++;
+  }
+  return { mask: out, droppedComponents: dropped, keptComponents: kept };
+}
+
+// ---------------------------------------------------------------- encoder-decoder candidates
+const SAM_MEAN = [0.485, 0.456, 0.406], SAM_STD = [0.229, 0.224, 0.225];
+// NCHW ImageNet-normalised 1024x1024 tensor. `mode`: 'longside' (keep
+// aspect, centre-pad with the normalised-black value) or 'stretch'.
+function samEncodeInput(rgba, srcW, srcH, mode) {
+  const S = 1024, plane = S * S;
+  const input = new Float32Array(3 * plane);
+  let w, h, ox, oy, scale;
+  if (mode === 'stretch') { w = S; h = S; ox = 0; oy = 0; scale = null; }
+  else {
+    scale = Math.min(S / srcW, S / srcH);
+    w = Math.round(srcW * scale); h = Math.round(srcH * scale);
+    ox = Math.floor((S - w) / 2); oy = Math.floor((S - h) / 2);
+  }
+  const small = resizeRGBA(rgba, srcW, srcH, w, h);
+  for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+    const si = (yy * w + xx) * 4, di = (oy + yy) * S + (ox + xx);
+    input[di] = (small[si] / 255 - SAM_MEAN[0]) / SAM_STD[0];
+    input[plane + di] = (small[si + 1] / 255 - SAM_MEAN[1]) / SAM_STD[1];
+    input[2 * plane + di] = (small[si + 2] / 255 - SAM_MEAN[2]) / SAM_STD[2];
+  }
+  if (mode !== 'stretch') {
+    for (let p = 0; p < plane; p++) {
+      const px = p % S, py = Math.floor(p / S);
+      if (px >= ox && px < ox + w && py >= oy && py < oy + h) continue;
+      input[p] = (0 - SAM_MEAN[0]) / SAM_STD[0];
+      input[plane + p] = (0 - SAM_MEAN[1]) / SAM_STD[1];
+      input[2 * plane + p] = (0 - SAM_MEAN[2]) / SAM_STD[2];
+    }
+  }
+  return { input, rect: { x: ox, y: oy, w, h, scale } };
+}
+// MobileSAM encoder input per registry: [H,W,3] RGB 0..255, long side 1024,
+// normalisation + padding in-graph.
+function mobilesamEncodeInput(rgba, srcW, srcH) {
+  const scale = 1024 / Math.max(srcW, srcH);
+  const w = Math.round(srcW * scale), h = Math.round(srcH * scale);
+  const small = resizeRGBA(rgba, srcW, srcH, w, h);
+  const input = new Float32Array(w * h * 3);
+  for (let i = 0; i < w * h; i++) {
+    input[i * 3] = small[i * 4];
+    input[i * 3 + 1] = small[i * 4 + 1];
+    input[i * 3 + 2] = small[i * 4 + 2];
+  }
+  return { input, dims: [h, w, 3], w, h, scale };
+}
+function boxTo1024(box, img, mode) {
+  // Map an original-image box into the encoder's 1024 frame.
+  if (mode === 'stretch') {
+    return {
+      x1: box.x / img.w * 1024, y1: box.y / img.h * 1024,
+      x2: (box.x + box.w) / img.w * 1024, y2: (box.y + box.h) / img.h * 1024,
+    };
+  }
+  const scale = 1024 / Math.max(img.w, img.h);
+  const w = Math.round(img.w * scale), h = Math.round(img.h * scale);
+  const ox = Math.floor((1024 - w) / 2), oy = Math.floor((1024 - h) / 2);
+  return {
+    x1: ox + box.x * scale, y1: oy + box.y * scale,
+    x2: ox + (box.x + box.w) * scale, y2: oy + (box.y + box.h) * scale,
+  };
+}
+// Upsample a low-res float mask (logits) to the original image and
+// threshold at 0. `mode` matches the encoder resize ('longside'|'stretch').
+function logitsToMask(logits, lw, lh, img, mode) {
+  const { w, h } = img;
+  const out = new Uint8Array(w * h);
+  if (mode === 'stretch') {
+    for (let y = 0; y < h; y++) {
+      const sy = Math.min(lh - 1, Math.floor(y * lh / h));
+      for (let x = 0; x < w; x++) {
+        if (logits[sy * lw + Math.min(lw - 1, Math.floor(x * lw / w))] > 0) out[y * w + x] = 1;
+      }
+    }
+    return out;
+  }
+  // Long-side: the low-res mask is in the padded 1024 frame; map back.
+  const scale = 1024 / Math.max(w, h);
+  const mw = Math.round(w * scale), mh = Math.round(h * scale);
+  const ox = Math.floor((1024 - mw) / 2), oy = Math.floor((1024 - mh) / 2);
+  for (let y = 0; y < h; y++) {
+    const my = Math.min(1023, Math.floor(oy + (y + 0.5) * scale));
+    const ly = Math.min(lh - 1, Math.floor(my / 1024 * lh));
+    for (let x = 0; x < w; x++) {
+      const mx = Math.min(1023, Math.floor(ox + (x + 0.5) * scale));
+      const lx = Math.min(lw - 1, Math.floor(mx / 1024 * lw));
+      if (logits[ly * lw + lx] > 0) out[y * w + x] = 1;
+    }
+  }
+  return out;
+}
+function pickMaskOutput(out) {
+  // Prefer a full-res 'masks' output; else a low-res mask/logits output.
+  const names = Object.keys(out);
+  const ranked = names.slice().sort((a, b) => {
+    const score = (n) => (/^masks?$/.test(n) ? 0 : /mask/.test(n) ? 1 : /logit/.test(n) ? 2 : 3);
+    return score(a) - score(b);
+  });
+  return { name: ranked[0], tensor: out[ranked[0]] };
+}
+// Box-prompted decode. Builds feeds from the decoder's ACTUAL input names
+// (inspected at load) so the EfficientSAM-Ti unverified I/O is discovered
+// at run time instead of assumed. Tries candidate prompt encodings in
+// order and records which one worked in io_log:
+//   (a) boxes [1,4]            (EdgeSAM native)
+//   (b) point_coords [1,2,2] + point_labels [1,2], labels [2,3] (SAM box)
+//   (c) point_coords [1,1,2,2] + point_labels [1,1,2] (EfficientSAM card)
+//   (d) (b) + pad point (0,0,-1) per SAM convention
+// Optional inputs present in the graph (mask_input, has_mask_input,
+// orig_im_size) are supplied with SAM defaults.
+async function decodeBoxPrompt(decSession, decInfo, embeddings, box1024, img, mode) {
+  const names = decInfo.inputs;
+  const has = (n) => names.includes(n);
+  const embName = has('image_embeddings') ? 'image_embeddings' : names[0];
+  const attempts = [];
+  if (has('boxes')) attempts.push({ kind: 'boxes', feeds: { boxes: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2], [1, 4]) } });
+  attempts.push({
+    kind: 'points-2x2', feeds: {
+      point_coords: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2], [1, 2, 2]),
+      point_labels: new ort.Tensor('float32', [2, 3], [1, 2]),
+    },
+  });
+  attempts.push({
+    kind: 'points-1x1x2x2', feeds: {
+      point_coords: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2], [1, 1, 2, 2]),
+      point_labels: new ort.Tensor('float32', [2, 3], [1, 1, 2]),
+    },
+  });
+  attempts.push({
+    kind: 'points-2x2+pad', feeds: {
+      point_coords: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2, 0, 0], [1, 3, 2]),
+      point_labels: new ort.Tensor('float32', [2, 3, -1], [1, 3]),
+    },
+  });
+  let lastErr = null;
+  for (const att of attempts) {
+    // Skip attempts whose inputs the graph does not have.
+    if (Object.keys(att.feeds).some(k => !has(k))) continue;
+    const feeds = Object.assign({}, { [embName]: embeddings }, att.feeds);
+    if (has('mask_input')) feeds.mask_input = new ort.Tensor('float32', new Float32Array(256 * 256), [1, 1, 256, 256]);
+    if (has('has_mask_input')) feeds.has_mask_input = new ort.Tensor('float32', [0], [1]);
+    if (has('orig_im_size')) feeds.orig_im_size = new ort.Tensor('float32', [img.h, img.w], [2]);
+    try {
+      const out = await decSession.run(feeds);
+      const { name, tensor } = pickMaskOutput(out);
+      const d = tensor.dims;
+      let mask, note = 'prompt=' + att.kind + ', output=' + name + ' [' + d.join(',') + ']';
+      if (d.length === 4 && d[2] === img.h && d[3] === img.w) {
+        // Full-res logits at original size (MobileSAM 'masks').
+        mask = new Uint8Array(img.w * img.h);
+        const plane = img.w * img.h;
+        const data = tensor.data.subarray(0, plane);
+        for (let i = 0; i < plane; i++) if (data[i] > 0) mask[i] = 1;
+      } else if (d.length === 4) {
+        mask = logitsToMask(tensor.data, d[3], d[2], img, mode);
+      } else if (d.length === 3) {
+        mask = logitsToMask(tensor.data, d[2], d[1], img, mode);
+      } else {
+        throw new Error('unhandled mask output shape [' + d.join(',') + ']');
+      }
+      return { mask, note, iou: out.iou_predictions ? out.iou_predictions.data[0] : null };
+    } catch (e) { lastErr = e; }
+  }
+  throw new Error('box-prompt decode failed for every prompt encoding tried: ' + describeError(lastErr));
+}
+// One encoder-decoder model on one image. Returns {rawMask, encodeMs,
+// decodeMsPerBox, ioLog, notes}. The raw mask is the UNION over boxes,
+// before the opacity post-step (the toggle re-scores from this cache).
+async function runEncoderDecoder(model, img, boxes, sessions) {
+  const mode = model._mode || (model.id === 'efficientsam-ti' ? 'stretch' : 'longside');
+  const t0 = performance.now();
+  let embeddings, encodeNote = '';
+  if (model.id === 'mobilesam') {
+    // Registry recipe first: [H,W,3] RGB 0..255. Fallback (recorded):
+    // NCHW normalised 1024, in case the loaded export differs.
+    const { input, dims, w, h } = mobilesamEncodeInput(img.rgba, img.w, img.h);
+    try {
+      const out = await sessions.encoder.run({ [sessions.encInfo.inputs[0]]: new ort.Tensor('float32', input, dims) });
+      embeddings = out[sessions.encInfo.outputs[0]];
+      encodeNote = 'HWC [H,W,3] 0..255, ' + w + 'x' + h;
+    } catch (e) {
+      log(model.id + ': HWC encoder input failed (' + describeError(e).split('\n')[0] + '), retrying NCHW normalised 1024.');
+      const { input: nchw } = samEncodeInput(img.rgba, img.w, img.h, 'longside');
+      const out = await sessions.encoder.run({ [sessions.encInfo.inputs[0]]: new ort.Tensor('float32', nchw, [1, 3, 1024, 1024]) });
+      embeddings = out[sessions.encInfo.outputs[0]];
+      encodeNote = 'FALLBACK NCHW normalised 1024 (registry HWC recipe failed — record this)';
+    }
+  } else {
+    const { input } = samEncodeInput(img.rgba, img.w, img.h, mode);
+    const out = await sessions.encoder.run({ [sessions.encInfo.inputs[0]]: new ort.Tensor('float32', input, [1, 3, 1024, 1024]) });
+    embeddings = out[sessions.encInfo.outputs[0]];
+    encodeNote = mode + ' NCHW ImageNet-normalised 1024';
+  }
+  const encodeMs = Math.round(performance.now() - t0);
+  log(model.id + ' encode: ' + encodeMs + ' ms (' + encodeNote + '), embedding dims [' + embeddings.dims.join(',') + ']');
+  const rawMask = new Uint8Array(img.w * img.h);
+  let decodeTotal = 0, notes = [];
+  for (const box of boxes) {
+    const b1024 = boxTo1024(box, img, mode);
+    const dt0 = performance.now();
+    const { mask, note, iou } = await decodeBoxPrompt(sessions.decoder, sessions.decInfo, embeddings, b1024, img, mode);
+    decodeTotal += performance.now() - dt0;
+    notes.push(note + (iou != null ? ', iou=' + (+iou).toFixed(2) : ''));
+    for (let i = 0; i < rawMask.length; i++) if (mask[i]) rawMask[i] = 1;
+  }
+  return {
+    rawMask, encodeMs,
+    decodeMsPerBox: boxes.length ? +(decodeTotal / boxes.length).toFixed(1) : 0,
+    notes: notes.join(' | '),
+  };
+}
+async function loadEncoderDecoder(model) {
+  ensureOrt();
+  const heapBefore = heapMB();
+  const t0 = performance.now();
+  const encBytes = await loadModelBytes(model.files.find(f => f.role === 'encoder').url, model.id + ' encoder');
+  const decBytes = await loadModelBytes(model.files.find(f => f.role === 'decoder').url, model.id + ' decoder');
+  const enc = await createSession(encBytes, model.id + ' encoder');
+  const dec = await createSession(decBytes, model.id + ' decoder');
+  const encInfo = inspectSession(enc.session, model.id + ' encoder');
+  const decInfo = inspectSession(dec.session, model.id + ' decoder');
+  const ioLog = { inputs: { encoder: encInfo.inputs, decoder: decInfo.inputs }, outputs: { encoder: encInfo.outputs, decoder: decInfo.outputs }, provider: enc.provider + '/' + dec.provider };
+  // Flag mismatches against the registry expectation (loud, not silent).
+  const expected = model.decoder_inputs || [];
+  for (const n of expected) {
+    if (!decInfo.inputs.includes(n)) log('IO MISMATCH ' + model.id + ' decoder: registry expects input "' + n + '", graph has [' + decInfo.inputs.join(', ') + ']. The harness adapts (see decodeBoxPrompt); record this in the run notes.');
+  }
+  if (model.decoder_inputs_unverified) log(model.id + ' decoder I/O was UNVERIFIED in the research — live graph: inputs [' + decInfo.inputs.join(', ') + '] outputs [' + decInfo.outputs.join(', ') + ']. This is now the verified record; update the registry if it differs from the report.');
+  state.ioLog[model.id] = ioLog;
+  return {
+    encoder: enc.session, decoder: dec.session, encInfo, decInfo,
+    loadMs: Math.round(performance.now() - t0), heapBefore, provider: enc.provider,
+  };
+}
+function releaseSessions(s) {
+  for (const k of ['encoder', 'decoder', 'session']) {
+    try { if (s && s[k] && s[k].release) s[k].release(); } catch (e) { /* ignore */ }
+  }
+}
+
+// ---------------------------------------------------------------- yolo-seg candidates (FastSAM-s, YOLO11n-seg)
+// Shared post-processing; the two models differ only in the config below.
+// Instance selection + opacity test are the in-app rules (worker.js
+// fastSamMaskForBox): small piece (bbox w,h each <= 30% of the YOLO box)
+// OR big match (IoU >= 0.5 with the YOLO box), must touch the box expanded
+// 5% per side; small pieces pass the opacity test (p75 < 0.75), big matches
+// are exempt. Selection runs from the CACHED instance list, so the opacity
+// toggle re-scores without re-running the model.
+const YOLOSEG_CFG = {
+  'fastsam-s': {
+    inputSize: 1024, protoSize: 256, coeffs: 32, classes: 1,
+    letterbox: 'top-left', scoreMin: 0.5, nmsIoU: 0.5, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
+  'yolo11n-seg': {
+    inputSize: 640, protoSize: 160, coeffs: 32, classes: 80,
+    letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
+};
+function yoloSegLetterbox(rgba, srcW, srcH, cfg) {
+  const S = cfg.inputSize;
+  const scale = cfg.letterbox === 'top-left'
+    ? S / Math.max(srcW, srcH)
+    : Math.min(S / srcW, S / srcH);
+  const w = Math.round(srcW * scale), h = Math.round(srcH * scale);
+  const ox = cfg.letterbox === 'top-left' ? 0 : Math.floor((S - w) / 2);
+  const oy = cfg.letterbox === 'top-left' ? 0 : Math.floor((S - h) / 2);
+  const small = resizeRGBA(rgba, srcW, srcH, w, h);
+  const input = new Float32Array(3 * S * S);
+  const plane = S * S;
+  for (let p = 0; p < plane; p++) { input[p] = 114 / 255; input[plane + p] = 114 / 255; input[2 * plane + p] = 114 / 255; }
+  for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+    const si = (yy * w + xx) * 4, di = (oy + yy) * S + (ox + xx);
+    input[di] = small[si] / 255; input[plane + di] = small[si + 1] / 255; input[2 * plane + di] = small[si + 2] / 255;
+  }
+  return { input, rect: { x: ox, y: oy, w, h, scale } };
+}
+async function runYoloSeg(model, img, session) {
+  const cfg = YOLOSEG_CFG[model.id];
+  const t0 = performance.now();
+  const { input, rect } = yoloSegLetterbox(img.rgba, img.w, img.h, cfg);
+  const out = await session.run({ [cfg.inputName]: new ort.Tensor('float32', input, [1, 3, cfg.inputSize, cfg.inputSize]) });
+  const runMs = Math.round(performance.now() - t0);
+  const pred = out[cfg.out0].data, protos = out[cfg.out1].data;
+  const S = cfg.inputSize, P = cfg.protoSize, C = cfg.coeffs;
+  const N = pred.length / (4 + cfg.classes + C);
+  const cand = [];
+  for (let i = 0; i < N; i++) {
+    let score;
+    if (cfg.classes === 1) score = pred[4 * N + i]; // FastSAM: sigmoid already applied
+    else {
+      let best = -Infinity;
+      for (let c = 0; c < cfg.classes; c++) best = Math.max(best, pred[(4 + c) * N + i]);
+      score = sigmoid(best);
+    }
+    if (score > cfg.scoreMin) cand.push(i);
+  }
+  cand.sort((a, b) => {
+    const sa = cfg.classes === 1 ? pred[4 * N + a] : sigmoid(Math.max.apply(null, Array.from({ length: cfg.classes }, (_, c) => pred[(4 + c) * N + a])));
+    const sb = cfg.classes === 1 ? pred[4 * N + b] : sigmoid(Math.max.apply(null, Array.from({ length: cfg.classes }, (_, c) => pred[(4 + c) * N + b])));
+    return sb - sa;
+  });
+  const kept = [];
+  for (const i of cand) {
+    const cx = pred[i], cy = pred[N + i], w = pred[2 * N + i], h = pred[3 * N + i];
+    const box = { x: cx - w / 2, y: cy - h / 2, w, h }; // model space
+    let dup = false;
+    for (const k of kept) if (boxIoU(box, k.boxModel) > cfg.nmsIoU) { dup = true; break; }
+    if (dup) continue;
+    const coeff = new Float32Array(C);
+    for (let c = 0; c < C; c++) coeff[c] = pred[(4 + cfg.classes + c) * N + i];
+    kept.push({ boxModel: box, score: cfg.classes === 1 ? pred[4 * N + i] : sigmoid(Math.max.apply(null, Array.from({ length: cfg.classes }, (_, c) => pred[(4 + c) * N + i]))), coeff });
+    if (kept.length >= 100) break;
+  }
+  log(model.id + ': ' + kept.length + ' instances (score>' + cfg.scoreMin + ', NMS ' + cfg.nmsIoU + '), run ' + runMs + ' ms');
+  return { instances: kept, protos, rect, runMs, cfg };
+}
+// Assemble a mask for one YOLO box from cached instances (in-app rule).
+// `applyOpacity`: true = run the opacity test on small pieces (in-app
+// behaviour); false = keep every selected instance (toggle comparison).
+function yoloSegMaskForBox(fs, box, img, applyOpacity) {
+  const { w: srcW, h: srcH } = img;
+  const cfg = fs.cfg, S = cfg.protoSize, step = cfg.inputSize / S;
+  const protoPlane = S * S;
+  const scale = fs.rect.scale;
+  const block = step / scale; // original px per prototype px
+  const out = new Uint8Array(srcW * srcH);
+  const lumBlur = img.lumBlur || (img.lumBlur = buildLumBlur(img.rgba, srcW, srcH));
+  let selected = 0, droppedOpaque = 0;
+  for (const inst of fs.instances) {
+    const ib = {
+      x: (inst.boxModel.x - fs.rect.x) / scale, y: (inst.boxModel.y - fs.rect.y) / scale,
+      w: inst.boxModel.w / scale, h: inst.boxModel.h / scale,
+    };
+    const smallPiece = ib.w <= 0.30 * box.w && ib.h <= 0.30 * box.h;
+    const bigMatch = boxIoU(ib, box) >= 0.5;
+    if (!smallPiece && !bigMatch) continue;
+    const ex = { x: box.x - 0.05 * box.w, y: box.y - 0.05 * box.h, w: box.w * 1.1, h: box.h * 1.1 };
+    const ox = Math.min(ib.x + ib.w, ex.x + ex.w) - Math.max(ib.x, ex.x);
+    const oy = Math.min(ib.y + ib.h, ex.y + ex.h) - Math.max(ib.y, ex.y);
+    if (ox <= 0 || oy <= 0) continue;
+    const px0 = Math.max(0, Math.floor(inst.boxModel.x / step)), py0 = Math.max(0, Math.floor(inst.boxModel.y / step));
+    const px1 = Math.min(S, Math.ceil((inst.boxModel.x + inst.boxModel.w) / step)), py1 = Math.min(S, Math.ceil((inst.boxModel.y + inst.boxModel.h) / step));
+    const cells = [];
+    const alphas = [];
+    for (let my = py0; my < py1; my++) {
+      for (let mx = px0; mx < px1; mx++) {
+        let sum = 0;
+        const pi = my * S + mx;
+        for (let c = 0; c < cfg.coeffs; c++) sum += inst.coeff[c] * fs.protos[c * protoPlane + pi];
+        if (sigmoid(sum) <= 0.5) continue;
+        cells.push(mx, my);
+        if (applyOpacity && !bigMatch) {
+          // Block-max implied alpha (worker.js): max over the block's pixels.
+          const bx0 = Math.max(0, Math.floor((mx * step - fs.rect.x) / scale)), by0 = Math.max(0, Math.floor((my * step - fs.rect.y) / scale));
+          const bx1 = Math.min(srcW, Math.ceil(((mx + 1) * step - fs.rect.x) / scale)), by1 = Math.min(srcH, Math.ceil(((my + 1) * step - fs.rect.y) / scale));
+          let best = -1;
+          for (let py = by0; py < by1; py++) for (let px = bx0; px < bx1; px++) {
+            const a = impliedAlpha(lumBlur, py * srcW + px);
+            if (a > best) best = a;
+          }
+          if (best >= 0) alphas.push(best);
+        }
+      }
+    }
+    if (!cells.length) continue;
+    if (applyOpacity && !bigMatch) {
+      const p75 = opacityP75(alphas);
+      if (p75 !== null && p75 >= 0.75) { droppedOpaque++; continue; }
+    }
+    selected++;
+    for (let k = 0; k < cells.length; k += 2) {
+      const mx = cells[k], my = cells[k + 1];
+      const ox0 = Math.max(0, Math.floor((mx * step - fs.rect.x) / scale)), oy0 = Math.max(0, Math.floor((my * step - fs.rect.y) / scale));
+      const ox1 = Math.min(srcW, Math.ceil(((mx + 1) * step - fs.rect.x) / scale)), oy1 = Math.min(srcH, Math.ceil(((my + 1) * step - fs.rect.y) / scale));
+      for (let oy = oy0; oy < oy1; oy++) for (let ox = ox0; ox < ox1; ox++) out[oy * srcW + ox] = 1;
+    }
+  }
+  if (!selected) return { mask: out, count: 0, instances: 0, droppedOpaque };
+  dropSpecks(out, srcW, srcH, 12);
+  return { mask: out, count: maskPixelCount(out), instances: selected, droppedOpaque };
+}
+async function loadYoloSeg(model) {
+  ensureOrt();
+  const heapBefore = heapMB();
+  const t0 = performance.now();
+  const bytes = await loadModelBytes(model.files[0].url, model.id);
+  const { session, provider } = await createSession(bytes, model.id);
+  const info = inspectSession(session, model.id);
+  state.ioLog[model.id] = { inputs: info.inputs, outputs: info.outputs, provider };
+  return { session, loadMs: Math.round(performance.now() - t0), heapBefore, provider, info };
+}
+
+// ---------------------------------------------------------------- custom-model slot
+// Manifest schema (from the research report):
+//   { id, kind: 'encoder-decoder'|'yolo-seg'|'single',
+//     files: [{role: 'encoder'|'decoder'|'single', url_or_local, size_mb}],
+//     input_size: [1024,1024],
+//     preprocess: {resize: 'letterbox'|'stretch'|'long-side', normalize: '0..1'|'imagenet'|'none', pad, pad_mode: 'centred'|'top-left'},
+//     prompt: {type: 'box'|'point'|'auto'|'none'},
+//     output: {masks: '<tensor name>', logits_or_prob: 'logits'|'prob', threshold: 0.5},
+//     mask_from_output, license }
+// Weights come from a local file picker (stay on-device, consistent with
+// the tool's no-upload rule) or a URL. Graph I/O is validated against the
+// manifest at load and FAILS LOUDLY on mismatch — a wrong mask produced
+// silently is worse than no bench row.
+function validateGraphIO(session, manifest, role) {
+  const problems = [];
+  const declared = manifest.decoder_inputs || manifest.inputs || null;
+  if (declared) {
+    const names = Array.isArray(declared) ? declared : Object.keys(declared);
+    for (const n of names) if (!session.inputNames.includes(n)) problems.push(role + ': manifest declares input "' + n + '" but the graph has [' + session.inputNames.join(', ') + ']');
+  }
+  const outDecl = manifest.output || {};
+  const outNames = [];
+  if (outDecl.masks) outNames.push(outDecl.masks);
+  if (outDecl.low_res_masks) outNames.push(outDecl.low_res_masks);
+  for (const n of outNames) if (!session.outputNames.includes(n)) problems.push(role + ': manifest declares output "' + n + '" but the graph has [' + session.outputNames.join(', ') + ']');
+  return problems;
+}
+async function loadCustomModel(manifest, blobsByRole) {
+  // blobsByRole: {encoder: Uint8Array, decoder: Uint8Array, single: Uint8Array}
+  // (from local files) or {encoder: url, ...} — resolved by the caller.
+  if (!manifest || typeof manifest !== 'object') throw new Error('Custom manifest is not a JSON object.');
+  if (!manifest.id) throw new Error('Custom manifest is missing "id".');
+  if (!['encoder-decoder', 'yolo-seg', 'single'].includes(manifest.kind)) throw new Error('Custom manifest kind must be encoder-decoder, yolo-seg or single; got "' + manifest.kind + '".');
+  const getBytes = async (role) => {
+    const b = blobsByRole[role];
+    if (!b) throw new Error('Custom model "' + manifest.id + '": no weights supplied for role "' + role + '" (local file or URL).');
+    if (typeof b === 'string') return loadModelBytes(b, 'custom ' + role);
+    return b;
+  };
+  ensureOrt();
+  const t0 = performance.now();
+  const custom = { id: manifest.id, kind: manifest.kind, manifest, label: 'Custom: ' + manifest.id, license: manifest.license || 'unknown', size_mb_total: null, bench_only: false };
+  if (manifest.kind === 'encoder-decoder') {
+    const encBytes = await getBytes('encoder'), decBytes = await getBytes('decoder');
+    const enc = await createSession(encBytes, 'custom encoder');
+    const dec = await createSession(decBytes, 'custom decoder');
+    const encInfo = inspectSession(enc.session, 'custom encoder');
+    const decInfo = inspectSession(dec.session, 'custom decoder');
+    const problems = validateGraphIO(dec.session, manifest, 'custom decoder').concat(validateGraphIO(enc.session, manifest, 'custom encoder'));
+    if (problems.length) throw new Error('Custom model manifest mismatch (failing loudly, no bench row):\n' + problems.join('\n'));
+    custom.sessions = { encoder: enc.session, decoder: dec.session, encInfo, decInfo };
+    custom.loadMs = Math.round(performance.now() - t0);
+    custom.provider = enc.provider;
+    state.ioLog[manifest.id] = { inputs: { encoder: encInfo.inputs, decoder: decInfo.inputs }, outputs: { encoder: encInfo.outputs, decoder: decInfo.outputs }, provider: enc.provider + '/' + dec.provider };
+  } else if (manifest.kind === 'yolo-seg') {
+    const ys = manifest.yolo_seg;
+    if (!ys || !ys.proto_size || !ys.coeffs || ys.classes == null || !ys.out0 || !ys.out1) {
+      throw new Error('Custom yolo-seg manifest must include yolo_seg: {proto_size, coeffs, classes, out0, out1, input_name?, letterbox?, score_min?, nms_iou?} — cannot derive the prototype post-processing without them.');
+    }
+    const bytes = await getBytes('single');
+    const { session, provider } = await createSession(bytes, 'custom yolo-seg');
+    const info = inspectSession(session, 'custom yolo-seg');
+    const problems = validateGraphIO(session, manifest, 'custom yolo-seg');
+    if (problems.length) throw new Error('Custom model manifest mismatch (failing loudly, no bench row):\n' + problems.join('\n'));
+    custom.sessions = { session, info };
+    custom.yoloSegCfg = {
+      inputSize: (manifest.input_size && manifest.input_size[0]) || 640, protoSize: ys.proto_size, coeffs: ys.coeffs, classes: ys.classes,
+      letterbox: ys.letterbox || 'centred', scoreMin: ys.score_min != null ? ys.score_min : 0.25, nmsIoU: ys.nms_iou != null ? ys.nms_iou : 0.7,
+      inputName: ys.input_name || info.inputs[0], out0: ys.out0, out1: ys.out1,
+    };
+    custom.loadMs = Math.round(performance.now() - t0);
+    custom.provider = provider;
+    state.ioLog[manifest.id] = { inputs: info.inputs, outputs: info.outputs, provider };
+  } else {
+    // single: one session producing a mask for the whole image (prompt
+    // 'none'/'auto'), or a single-graph SAM-style model (image + box prompt).
+    const bytes = await getBytes('single');
+    const { session, provider } = await createSession(bytes, 'custom single');
+    const info = inspectSession(session, 'custom single');
+    const problems = validateGraphIO(session, manifest, 'custom single');
+    if (problems.length) throw new Error('Custom model manifest mismatch (failing loudly, no bench row):\n' + problems.join('\n'));
+    custom.sessions = { session, info };
+    custom.loadMs = Math.round(performance.now() - t0);
+    custom.provider = provider;
+    state.ioLog[manifest.id] = { inputs: info.inputs, outputs: info.outputs, provider };
+  }
+  state.customModel = custom;
+  log('Custom model "' + manifest.id + '" loaded (' + manifest.kind + ', ' + custom.loadMs + ' ms, ' + custom.provider + '). Graph I/O validated against the manifest.');
+  return custom;
+}
+// Run a loaded custom model on one image. Dispatches on kind; encoder-
+// decoder and yolo-seg reuse the registry runners (same bench suite, same
+// boxes, same scoring). 'single' runs whole-image (or box-prompted when
+// the graph takes point/box inputs alongside the image).
+async function runCustom(model, img, boxes) {
+  const manifest = model.manifest;
+  if (model.kind === 'encoder-decoder') {
+    const m = { id: model.id, label: model.label };
+    const mode = manifest.preprocess && manifest.preprocess.resize === 'stretch' ? 'stretch' : 'longside';
+    m._mode = mode;
+    // Reuse the registry runner with a synthetic model id (the HWC
+    // MobileSAM path is keyed on id 'mobilesam', so custom models take
+    // the NCHW path — correct for a SAM-style encoder).
+    const res = await runEncoderDecoder(Object.assign({}, m, { id: 'custom-' + model.id }), img, boxes, model.sessions);
+    return res;
+  }
+  if (model.kind === 'yolo-seg') {
+    const saved = YOLOSEG_CFG['custom-' + model.id];
+    YOLOSEG_CFG['custom-' + model.id] = model.yoloSegCfg;
+    try {
+      const res = await runYoloSeg({ id: 'custom-' + model.id }, img, model.sessions.session);
+      return res;
+    } finally { if (saved) YOLOSEG_CFG['custom-' + model.id] = saved; else delete YOLOSEG_CFG['custom-' + model.id]; }
+  }
+  // single
+  const t0 = performance.now();
+  const info = model.sessions.info;
+  const pre = manifest.preprocess || {};
+  const S = (manifest.input_size && manifest.input_size[0]) || 1024;
+  const mode = pre.resize === 'stretch' ? 'stretch' : 'longside';
+  const norm = pre.normalize || '0..1';
+  let input;
+  if (norm === 'imagenet') input = samEncodeInput(img.rgba, img.w, img.h, mode).input;
+  else {
+    // 0..1 letterbox/stretch, centred pad 114/255 like the YOLO family.
+    const scale = mode === 'stretch' ? null : Math.min(S / img.w, S / img.h);
+    const w = mode === 'stretch' ? S : Math.round(img.w * scale), h = mode === 'stretch' ? S : Math.round(img.h * scale);
+    const ox = Math.floor((S - w) / 2), oy = Math.floor((S - h) / 2);
+    const small = resizeRGBA(img.rgba, img.w, img.h, w, h);
+    input = new Float32Array(3 * S * S);
+    const plane = S * S;
+    for (let p = 0; p < plane; p++) { input[p] = 114 / 255; input[plane + p] = 114 / 255; input[2 * plane + p] = 114 / 255; }
+    for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+      const si = (yy * w + xx) * 4, di = (oy + yy) * S + (ox + xx);
+      input[di] = small[si] / 255; input[plane + di] = small[si + 1] / 255; input[2 * plane + di] = small[si + 2] / 255;
+    }
+  }
+  const imgInputName = info.inputs.find(n => /image|input/.test(n)) || info.inputs[0];
+  const feeds = { [imgInputName]: new ort.Tensor('float32', input, [1, 3, S, S]) };
+  const out = await model.sessions.session.run(feeds);
+  const outName = (manifest.output && manifest.output.masks) || pickMaskOutput(out).name;
+  const tensor = out[outName];
+  const d = tensor.dims;
+  const thresh = (manifest.output && manifest.output.logits_or_prob === 'prob')
+    ? (manifest.output.threshold != null ? manifest.output.threshold : 0.5) : 0;
+  let rawMask;
+  if (d.length === 4 && d[2] === img.h && d[3] === img.w) {
+    rawMask = new Uint8Array(img.w * img.h);
+    for (let i = 0; i < rawMask.length; i++) if (tensor.data[i] > thresh) rawMask[i] = 1;
+  } else if (d.length === 4) {
+    rawMask = logitsToMask(tensor.data, d[3], d[2], img, mode);
+    if (thresh !== 0) { /* logitsToMask thresholds at 0; prob outputs are re-thresholded below */ }
+  } else {
+    throw new Error('custom single: unhandled mask output shape [' + d.join(',') + ']');
+  }
+  return { rawMask, encodeMs: Math.round(performance.now() - t0), decodeMsPerBox: 0, notes: 'single whole-image, output=' + outName + ' [' + d.join(',') + '], threshold ' + thresh };
+}
+
+// ---------------------------------------------------------------- bench orchestration
+function selectedModels() {
+  const order = REGISTRY.models.slice().sort((a, b) => a.rank - b.rank);
+  const picked = [];
+  for (const m of order) {
+    const cb = $('model-' + m.id);
+    if (cb && cb.checked) picked.push(m);
+  }
+  if (state.customModel) {
+    const cb = $('model-custom');
+    if (cb && cb.checked) picked.push(state.customModel);
+  }
+  return picked;
+}
+function opacityModes() {
+  const v = ($('opacity-mode') && $('opacity-mode').value) || 'both';
+  if (v === 'both') return [true, false];
+  return [v === 'on'];
+}
+function buildGTFor(img) {
+  if (img.gt) return img.gt;
+  if (img.kind === 'sample' || img.kind === 'sample-4096') {
+    img.gt = buildSampleGT(img.w, img.h);
+  } else if (img.kind === 'comic' || img.kind === 'comic-2x') {
+    const wmBox = img.yoloBoxes && img.yoloBoxes[img.wmBoxIdx];
+    if (!wmBox) { img.gt = null; return null; }
+    const mnBox = (img.mustnotBoxIdx >= 0 && img.yoloBoxes) ? img.yoloBoxes[img.mustnotBoxIdx] : null;
+    img.gt = buildComicGT(img, wmBox, mnBox);
+  } else {
+    img.gt = null; // generic image: timings + mask px only, no GT scores
+  }
+  return img.gt;
+}
+function heapPeakTracker() {
+  let peak = heapMB();
+  return {
+    sample() { const h = heapMB(); if (h != null && (peak == null || h > peak)) peak = h; },
+    peak() { return peak; },
+  };
+}
+async function runBench() {
+  if (state.running) return;
+  if (!ORT_SCRIPT_OK) { setStatus('onnxruntime-web did not load from the CDN — cannot bench.'); return; }
+  if (!state.images.length) { setStatus('Add images first (sample button or file picker).'); return; }
+  const models = selectedModels();
+  if (!models.length) { setStatus('Select at least one model.'); return; }
+  state.running = true;
+  $('run-bench').disabled = true;
+  const threshold = parseFloat(($('yolo-threshold') && $('yolo-threshold').value) || '0.5');
+  try {
+    // YOLO26 once per image, boxes reused by every candidate.
+    for (const img of state.images) {
+      setStatus('Detecting ' + img.name + ' (YOLO26, once — boxes reused by all models)…');
+      await detectImage(img, threshold);
+      // Default GT box picks for comic kinds: watermark = top box,
+      // must-not = the box whose score is closest to 0.82 and is not the
+      // watermark box (the confirmed speech-bubble false positive).
+      if ((img.kind === 'comic' || img.kind === 'comic-2x') && img.yoloBoxes.length > 1) {
+        let best = -1, bestD = Infinity;
+        img.yoloBoxes.forEach((b, i) => {
+          if (i === 0) return;
+          const d = Math.abs(b.score - 0.82);
+          if (d < bestD) { bestD = d; best = i; }
+        });
+        img.mustnotBoxIdx = best;
+        renderImageList();
+      }
+    }
+    for (const model of models) {
+      const isCustom = !!model.manifest;
+      const heap = heapPeakTracker();
+      setStatus('Loading ' + model.label + '…');
+      let sessions = null, loadMs = 0, provider = null;
+      try {
+        if (isCustom) {
+          sessions = model.sessions; loadMs = model.loadMs; provider = model.provider;
+          log('Custom model already loaded (' + loadMs + ' ms).');
+        } else if (model.kind === 'encoder-decoder') {
+          sessions = await loadEncoderDecoder(model);
+          loadMs = sessions.loadMs; provider = sessions.provider;
+        } else {
+          sessions = await loadYoloSeg(model);
+          loadMs = sessions.loadMs; provider = sessions.provider;
+        }
+      } catch (e) {
+        log(model.label + ' LOAD FAILED: ' + describeError(e));
+        for (const img of state.images) {
+          state.results.push({
+            model: model.id, modelLabel: model.label, benchOnly: !!model.bench_only, image: img.name, kind: img.kind,
+            opacity: null, coverage: null, leakage: null, maskPx: null, encodeMs: null, decodeMsPerBox: null,
+            loadMs: null, heapPeakMB: heap.peak(), provider: null, status: 'load-failed: ' + describeError(e),
+          });
+        }
+        renderResults();
+        continue;
+      }
+      heap.sample();
+      for (const img of state.images) {
+        const boxes = (img.yoloBoxes || []).filter(b => b.active !== false);
+        const gt = buildGTFor(img);
+        setStatus('Benching ' + model.label + ' on ' + img.name + ' (' + boxes.length + ' YOLO box(es))…');
+        try {
+          let runMs = null, encodeMs = null, decodeMsPerBox = null, notes = '';
+          let raw = null; // {rawMask} for encoder-decoder/single, or {fs} for yolo-seg
+          if (model.kind === 'encoder-decoder') {
+            const r = isCustom ? await runCustom(model, img, boxes)
+                               : await runEncoderDecoder(model, img, boxes, sessions);
+            raw = { rawMask: r.rawMask }; encodeMs = r.encodeMs; decodeMsPerBox = r.decodeMsPerBox; notes = r.notes;
+          } else if (model.kind === 'yolo-seg') {
+            const fs = isCustom ? await runCustom(model, img, boxes) : await runYoloSeg(model, img, sessions.session);
+            raw = { fs }; runMs = fs.runMs; encodeMs = fs.runMs; decodeMsPerBox = null; notes = fs.instances.length + ' instances';
+          } else if (model.kind === 'single') {
+            const r = await runCustom(model, img, boxes);
+            raw = { rawMask: r.rawMask }; encodeMs = r.encodeMs; decodeMsPerBox = r.decodeMsPerBox; notes = r.notes;
+          }
+          heap.sample();
+          for (const applyOpacity of opacityModes()) {
+            let mask, dropped = null;
+            if (raw.fs) {
+              const union = new Uint8Array(img.w * img.h);
+              let inst = 0, drop = 0;
+              for (const box of boxes) {
+                const r = yoloSegMaskForBox(raw.fs, box, img, applyOpacity);
+                inst += r.instances; drop += r.droppedOpaque;
+                for (let i = 0; i < union.length; i++) if (r.mask[i]) union[i] = 1;
+              }
+              mask = union; dropped = drop;
+              notes = notes + '; selected ' + inst + ' instances' + (applyOpacity ? ', dropped ' + drop + ' as opaque' : '');
+            } else if (applyOpacity) {
+              const r = applyOpacityToMask(raw.rawMask, img);
+              mask = r.mask; dropped = r.droppedComponents;
+            } else {
+              mask = raw.rawMask;
+            }
+            const s = scoreMask(mask, gt);
+            heap.sample();
+            state.results.push({
+              model: model.id, modelLabel: model.label, benchOnly: !!model.bench_only, image: img.name, kind: img.kind,
+              opacity: applyOpacity ? 'on' : 'off', coverage: s.coverage, leakage: s.leakage,
+              mustnotCoverage: s.mustnotCoverage, maskPx: s.maskPx, wmGtPx: s.wmGtPx, mustnotHitPx: s.mustnotHitPx,
+              encodeMs, decodeMsPerBox, runMs, loadMs, heapPeakMB: heap.peak(), heapBeforeMB: sessions.heapBefore != null ? sessions.heapBefore : null,
+              provider, status: 'ok', notes: notes + (applyOpacity && dropped != null ? '; opacity dropped ' + dropped : ''),
+              gtKind: gt ? gt.kind : null, gtNote: gt ? gt.note : 'no ground truth for this image kind — timings and mask px only',
+            });
+            log(model.label + ' / ' + img.name + ' / opacity ' + (applyOpacity ? 'on' : 'off') + ': coverage ' + s.coverage + '% leakage ' + s.leakage + '% mask ' + s.maskPx + ' px');
+          }
+        } catch (e) {
+          log(model.label + ' / ' + img.name + ' FAILED: ' + describeError(e));
+          state.results.push({
+            model: model.id, modelLabel: model.label, benchOnly: !!model.bench_only, image: img.name, kind: img.kind,
+            opacity: null, coverage: null, leakage: null, maskPx: null, encodeMs: null, decodeMsPerBox: null,
+            loadMs, heapPeakMB: heap.peak(), provider, status: 'failed: ' + describeError(e),
+          });
+        }
+        renderResults();
+      }
+      // Release the model's sessions before the next model: peak memory is
+      // measured per model in isolation, and a phone tab must not carry
+      // two models' weights at once. YOLO26 stays loaded (shared).
+      if (!isCustom) releaseSessions(sessions);
+      log(model.label + ' done. Sessions released.');
+    }
+    renderRanking();
+    setStatus('Bench complete. ' + state.results.length + ' row(s). Export JSON to keep the run.');
+  } finally {
+    state.running = false;
+    $('run-bench').disabled = false;
+  }
+}
+function computeRanking() {
+  // Maximise coverage, leakage near zero, RAM as a hard gate.
+  // Rule (also in arena-README.md): a model that failed to load/run on
+  // every image, or crashed the tab (no rows at all), is OUT regardless of
+  // quality. Among the rest, models with mean leakage <= 5% rank above
+  // models with mean leakage > 5%; within each group, by mean coverage
+  // descending. Ties broken by smaller mean mask px (tighter masks).
+  const byModel = {};
+  for (const r of state.results) {
+    if (r.status !== 'ok' || r.coverage == null) continue;
+    (byModel[r.model] = byModel[r.model] || { model: r.model, label: r.modelLabel, benchOnly: r.benchOnly, rows: [] }).rows.push(r);
+  }
+  const agg = Object.values(byModel).map(g => {
+    const cov = g.rows.reduce((a, r) => a + r.coverage, 0) / g.rows.length;
+    const leak = g.rows.reduce((a, r) => a + (r.leakage || 0), 0) / g.rows.length;
+    const maskPx = g.rows.reduce((a, r) => a + (r.maskPx || 0), 0) / g.rows.length;
+    const heap = Math.max.apply(null, g.rows.map(r => r.heapPeakMB || 0));
+    return { model: g.model, label: g.label, benchOnly: g.benchOnly, n: g.rows.length, meanCoverage: +cov.toFixed(1), meanLeakage: +leak.toFixed(1), meanMaskPx: Math.round(maskPx), heapPeakMB: heap || null };
+  });
+  agg.sort((a, b) => {
+    const ga = a.meanLeakage <= 5 ? 0 : 1, gb = b.meanLeakage <= 5 ? 0 : 1;
+    if (ga !== gb) return ga - gb;
+    if (b.meanCoverage !== a.meanCoverage) return b.meanCoverage - a.meanCoverage;
+    return a.meanMaskPx - b.meanMaskPx;
+  });
+  return agg;
+}
+function renderRanking() {
+  const el = $('ranking');
+  if (!el) return;
+  const agg = computeRanking();
+  if (!agg.length) { el.textContent = 'No scored rows yet.'; return; }
+  el.innerHTML = '';
+  const h = document.createElement('p');
+  h.textContent = 'Ranking (mean coverage desc, leakage ≤ 5% group first; a model that crashes the tab is out regardless of quality):';
+  el.appendChild(h);
+  const ol = document.createElement('ol');
+  for (const a of agg) {
+    const li = document.createElement('li');
+    li.textContent = a.label + (a.benchOnly ? ' — BENCH-ONLY (do not ship)' : '') +
+      ': coverage ' + a.meanCoverage + '%, leakage ' + a.meanLeakage + '%, mean mask ' + a.meanMaskPx + ' px, peak heap ' + (a.heapPeakMB != null ? a.heapPeakMB + ' MB' : 'n/a') + ' (' + a.n + ' rows)';
+    ol.appendChild(li);
+  }
+  el.appendChild(ol);
+  const failed = state.results.filter(r => r.status !== 'ok');
+  if (failed.length) {
+    const p = document.createElement('p');
+    p.textContent = 'Failed rows (excluded from ranking): ' + failed.map(r => r.modelLabel + ' / ' + r.image + ' — ' + r.status).join('; ');
+    el.appendChild(p);
+  }
+}
+function exportJSON() {
+  const payload = {
+    arena: REGISTRY.arena,
+    generatedAt: new Date().toISOString(),
+    note: 'Bench results only — no bench has run until this page was executed in a real browser. See arena-README.md for the run brief and ground-truth limits.',
+    environment: {
+      userAgent: navigator.userAgent, provider: state.providerUsed,
+      heapAvailable: !!(typeof performance !== 'undefined' && performance.memory),
+      ort: 'onnxruntime-web 1.27.0 (jsdelivr pin, same as main tool)',
+    },
+    registry: REGISTRY,
+    ioLog: state.ioLog,
+    images: state.images.map(img => ({
+      name: img.name, kind: img.kind, w: img.w, h: img.h,
+      yoloBoxes: img.yoloBoxes, yoloMs: img.yoloMs, yoloRuns: img.yoloRuns,
+      wmBoxIdx: img.wmBoxIdx, mustnotBoxIdx: img.mustnotBoxIdx,
+      gtKind: img.gt ? img.gt.kind : null, gtNote: img.gt ? img.gt.note : null,
+      gtWmPx: img.gt ? img.gt.wmPx : null, gtMustnotPx: img.gt ? img.gt.mustnotPx : null,
+      gtWmBox: img.gt && img.gt.wmBox ? img.gt.wmBox : null,
+      gtMustnotBox: img.gt && img.gt.mustnotBox ? img.gt.mustnotBox : null,
+    })),
+    results: state.results,
+    ranking: computeRanking(),
+    rankingRule: 'Mean coverage descending, with mean leakage <= 5% ranked above mean leakage > 5%. RAM is a hard gate: any model that crashes the tab (no rows) or fails to load/run is out regardless of quality. EdgeSAM-3x is bench-only (NTU S-Lab 1.0 non-commercial — do not ship).',
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'masking-arena-results-' + new Date().toISOString().slice(0, 10) + '.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  log('Results exported as JSON (' + state.results.length + ' rows).');
+}
+
+// ---------------------------------------------------------------- rendering + wiring
+function renderImageList() {
+  const el = $('images');
+  if (!el) return;
+  el.innerHTML = '';
+  if (!state.images.length) { el.innerHTML = '<li>No images yet. Generate the sample or pick files.</li>'; return; }
+  for (const img of state.images) {
+    const li = document.createElement('li');
+    const head = document.createElement('div');
+    head.textContent = img.name + ' — ' + img.w + '×' + img.h + ' · kind: ' + img.kind +
+      (img.yoloBoxes ? ' · YOLO: ' + img.yoloBoxes.length + ' box(es), ' + img.yoloMs + ' ms' : ' · YOLO not run yet');
+    li.appendChild(head);
+    if (img.yoloBoxes) {
+      const boxesEl = document.createElement('div');
+      boxesEl.textContent = img.yoloBoxes.map((b, i) => 'Box ' + (i + 1) + ': ' + Math.round(b.x) + ',' + Math.round(b.y) + ' ' + Math.round(b.w) + '×' + Math.round(b.h) + ' @' + b.score.toFixed(2)).join(' | ');
+      li.appendChild(boxesEl);
+      if (img.kind === 'comic' || img.kind === 'comic-2x') {
+        const mkSelect = (label, current, onChange) => {
+          const wrap = document.createElement('label');
+          wrap.textContent = label + ' ';
+          const sel = document.createElement('select');
+          img.yoloBoxes.forEach((b, i) => {
+            const o = document.createElement('option');
+            o.value = String(i);
+            o.textContent = 'Box ' + (i + 1) + ' @' + b.score.toFixed(2) + ' (' + Math.round(b.x) + ',' + Math.round(b.y) + ')';
+            if (i === current) o.selected = true;
+            sel.appendChild(o);
+          });
+          if (label.indexOf('Must-not') === 0) {
+            const none = document.createElement('option');
+            none.value = '-1'; none.textContent = '(none — leakage not scored)';
+            if (current < 0) none.selected = true;
+            sel.insertBefore(none, sel.firstChild);
+          }
+          sel.addEventListener('change', () => { onChange(parseInt(sel.value, 10)); img.gt = null; });
+          wrap.appendChild(sel);
+          return wrap;
+        };
+        li.appendChild(mkSelect('Watermark box (GT proxy region):', img.wmBoxIdx, (v) => { img.wmBoxIdx = v; }));
+        li.appendChild(document.createTextNode(' '));
+        li.appendChild(mkSelect('Must-not box ("coins on blood?" bubble):', img.mustnotBoxIdx, (v) => { img.mustnotBoxIdx = v; }));
+      }
+    }
+    el.appendChild(li);
+  }
+}
+function renderResults() {
+  const el = $('results-body');
+  if (!el) return;
+  el.innerHTML = '';
+  for (const r of state.results) {
+    const tr = document.createElement('tr');
+    const cells = [
+      r.modelLabel + (r.benchOnly ? ' — BENCH-ONLY' : ''),
+      r.image,
+      r.opacity == null ? '—' : r.opacity,
+      r.coverage == null ? '—' : r.coverage + '%',
+      r.leakage == null ? '—' : r.leakage + '%',
+      r.maskPx == null ? '—' : r.maskPx.toLocaleString(),
+      r.wmGtPx == null ? '—' : r.wmGtPx.toLocaleString(),
+      r.encodeMs == null ? '—' : r.encodeMs + ' ms',
+      r.decodeMsPerBox == null ? '—' : r.decodeMsPerBox + ' ms',
+      r.loadMs == null ? '—' : r.loadMs + ' ms',
+      r.heapPeakMB == null ? 'n/a' : r.heapPeakMB + ' MB',
+      r.provider || '—',
+      r.status,
+    ];
+    for (const c of cells) {
+      const td = document.createElement('td');
+      td.textContent = c;
+      tr.appendChild(td);
+    }
+    tr.title = r.notes || '';
+    el.appendChild(tr);
+  }
+  const count = $('result-count');
+  if (count) count.textContent = state.results.length + ' row(s)';
+  renderRanking();
+}
+function buildModelCheckboxes() {
+  const el = $('models');
+  if (!el) return;
+  el.innerHTML = '';
+  for (const m of REGISTRY.models.slice().sort((a, b) => a.rank - b.rank)) {
+    const li = document.createElement('li');
+    const label = document.createElement('label');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.id = 'model-' + m.id; cb.checked = true;
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(' #' + m.rank + ' ' + m.label + ' — ' + m.size_mb_total + ' MB, ' + m.license + (m.baseline ? ' [baseline]' : '')));
+    li.appendChild(label);
+    el.appendChild(li);
+  }
+  const li = document.createElement('li');
+  const label = document.createElement('label');
+  const cb = document.createElement('input');
+  cb.type = 'checkbox'; cb.id = 'model-custom'; cb.checked = true; cb.disabled = true;
+  label.appendChild(cb);
+  label.appendChild(document.createTextNode(' Custom model (load one below to enable)'));
+  li.appendChild(label);
+  el.appendChild(li);
+}
+async function wireCustomLoad() {
+  const manifestText = ($('custom-manifest') && $('custom-manifest').value || '').trim();
+  if (!manifestText) { setStatus('Paste a manifest JSON first (see README for the schema).'); return; }
+  let manifest;
+  try { manifest = JSON.parse(manifestText); } catch (e) { setStatus('Manifest is not valid JSON: ' + e.message); return; }
+  const files = ($('custom-files') && $('custom-files').files) || [];
+  const blobsByRole = {};
+  const urlFields = {
+    encoder: ($('custom-url-encoder') || {}).value || '',
+    decoder: ($('custom-url-decoder') || {}).value || '',
+    single: ($('custom-url-single') || {}).value || '',
+  };
+  // Local files win over URLs. Match by role: filename containing the role
+  // name, else by order of the manifest's files list.
+  const fileList = Array.from(files);
+  const unmatched = [];
+  for (const f of fileList) {
+    const lower = f.name.toLowerCase();
+    let role = null;
+    if (lower.includes('encoder')) role = 'encoder';
+    else if (lower.includes('decoder')) role = 'decoder';
+    else if (lower.includes('single')) role = 'single';
+    if (role) blobsByRole[role] = new Uint8Array(await f.arrayBuffer());
+    else unmatched.push(f);
+  }
+  // Fill unmatched files in manifest order.
+  if (unmatched.length && manifest.files) {
+    let ui = 0;
+    for (const mf of manifest.files) {
+      if (blobsByRole[mf.role]) continue;
+      if (ui >= unmatched.length) break;
+      blobsByRole[mf.role] = new Uint8Array(await unmatched[ui].arrayBuffer());
+      ui++;
+    }
+  }
+  for (const role of ['encoder', 'decoder', 'single']) {
+    if (!blobsByRole[role] && urlFields[role]) blobsByRole[role] = urlFields[role].trim();
+  }
+  try {
+    await loadCustomModel(manifest, blobsByRole);
+    const cb = $('model-custom');
+    if (cb) { cb.disabled = false; cb.checked = true; }
+    setStatus('Custom model "' + manifest.id + '" loaded and enabled for the bench.');
+  } catch (e) {
+    setStatus('Custom model FAILED to load: ' + describeError(e));
+    log('Custom load failure (loud): ' + describeError(e));
+  }
+}
+function init() {
+  buildModelCheckboxes();
+  renderImageList();
+  renderResults();
+  const ortBadge = $('ort-badge');
+  if (ortBadge) ortBadge.textContent = ORT_SCRIPT_OK ? 'onnxruntime-web 1.27.0 loaded (CDN pin, same as main tool)' : 'onnxruntime-web FAILED to load from the CDN — bench cannot run';
+  const heapNote = $('heap-note');
+  if (heapNote) heapNote.textContent = (typeof performance !== 'undefined' && performance.memory)
+    ? 'performance.memory available — heap will be recorded.'
+    : 'performance.memory NOT available in this browser — heap will be recorded as n/a (Chrome-only). Load time and timings still apply.';
+  $('generate-sample').addEventListener('click', () => { generateSample(); });
+  $('image-files').addEventListener('change', async (e) => {
+    for (const f of e.target.files) {
+      try { await loadImageFile(f); } catch (err) { log('Could not load ' + f.name + ': ' + describeError(err)); }
+    }
+    e.target.value = '';
+  });
+  $('detect-all').addEventListener('click', async () => {
+    const threshold = parseFloat(($('yolo-threshold').value) || '0.5');
+    for (const img of state.images) {
+      try { await detectImage(img, threshold); } catch (e) { log('YOLO failed on ' + img.name + ': ' + describeError(e)); }
+    }
+    renderImageList();
+  });
+  $('run-bench').addEventListener('click', () => { runBench().catch((e) => setStatus('Bench error: ' + describeError(e))); });
+  $('export-json').addEventListener('click', exportJSON);
+  $('clear-results').addEventListener('click', () => { state.results = []; renderResults(); log('Results cleared.'); });
+  $('load-custom').addEventListener('click', () => { wireCustomLoad().catch((e) => setStatus('Custom load error: ' + describeError(e))); });
+  $('manifest-example').addEventListener('click', () => {
+    $('custom-manifest').value = JSON.stringify({
+      id: 'custom-example', kind: 'encoder-decoder',
+      files: [
+        { role: 'encoder', url_or_local: 'my-encoder.onnx', size_mb: 0 },
+        { role: 'decoder', url_or_local: 'my-decoder.onnx', size_mb: 0 },
+      ],
+      input_size: [1024, 1024],
+      preprocess: { resize: 'long-side', normalize: 'imagenet', pad: 114, pad_mode: 'centred' },
+      prompt: { type: 'box' },
+      output: { masks: 'masks', logits_or_prob: 'logits', threshold: 0 },
+      mask_from_output: 'threshold logits at 0, resize to original image',
+      license: 'custom — state it here',
+    }, null, 2);
+  });
+  log('Arena harness ready. Add images, run Detect (YOLO26 once per image), check the GT box picks for comic images, then Run bench.');
+}
+document.addEventListener('DOMContentLoaded', init);

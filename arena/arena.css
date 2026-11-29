@@ -1,0 +1,59 @@
+/* Masking Model Arena — standalone bench harness styles. Kept deliberately
+   plain and separate from the main tool's styles.css. */
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 0 16px 48px;
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: #0f1115; color: #e8e8e8;
+}
+@media (prefers-color-scheme: light) {
+  body { background: #f6f6f4; color: #1c1c1c; }
+  .card { background: #fff; border-color: #ddd; }
+  table, th, td { border-color: #ddd; }
+  th { background: #f0f0ee; }
+  pre, textarea, input, select { background: #fff; color: #1c1c1c; border-color: #bbb; }
+  .warn { background: #fff3cd; color: #5c4300; border-color: #e6c200; }
+}
+a { color: #7db8e8; }
+header { max-width: 1100px; margin: 0 auto; }
+h1 { margin: 18px 0 4px; }
+h2 { margin: 0 0 8px; font-size: 18px; }
+.tagline { margin: 0 0 8px; color: #aaa; }
+.warn {
+  background: #3a2f00; color: #ffd75e; border: 1px solid #8a6d00;
+  padding: 8px 12px; border-radius: 6px;
+}
+main { max-width: 1100px; margin: 0 auto; display: grid; gap: 16px; }
+.card {
+  background: #181b21; border: 1px solid #2c313a; border-radius: 10px;
+  padding: 16px;
+}
+.btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+button, .btn {
+  font: inherit; cursor: pointer; padding: 8px 14px; border-radius: 6px;
+  border: 1px solid #555; background: #262b33; color: #eee;
+}
+button:disabled { opacity: 0.45; cursor: default; }
+.btn-primary { background: #2b6cb0; border-color: #2b6cb0; color: #fff; font-weight: 600; }
+.field-label { display: block; margin: 12px 0 4px; font-weight: 600; }
+input[type="range"] { width: 100%; max-width: 420px; }
+input[type="url"], select, textarea {
+  width: 100%; font: inherit; padding: 8px; border-radius: 6px;
+  border: 1px solid #555; background: #10131a; color: #eee;
+}
+textarea { font-family: ui-monospace, monospace; font-size: 13px; }
+.hint { color: #999; font-size: 13px; }
+ul#images li, ul#models li { margin: 6px 0; }
+ul#images select { width: auto; margin-left: 4px; padding: 2px 6px; }
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { border: 1px solid #2c313a; padding: 5px 8px; text-align: left; white-space: nowrap; }
+th { background: #22262e; }
+#ranking ol { margin: 8px 0; }
+#status { font-weight: 600; }
+pre#log {
+  background: #10131a; border: 1px solid #2c313a; border-radius: 6px;
+  padding: 10px; max-height: 320px; overflow: auto;
+  font: 12px/1.45 ui-monospace, monospace; white-space: pre-wrap;
+}
+footer { max-width: 1100px; margin: 24px auto 0; color: #999; font-size: 13px; }
