@@ -48,7 +48,7 @@ const IMG = 512;
 // 2026-11-27 re-test showed the old worker could still be served from the
 // Pages CDN ~10 min after a push, with no way to tell from the UI which copy
 // was running. The ping reply now carries this version and app.js logs it.
-const WORKER_VERSION = '2026-11-29a';
+const WORKER_VERSION = '2026-11-30a';
 const CACHE_NAME = 'watermark-remover-v1';
 
 let ortLoaded = false;
@@ -795,6 +795,17 @@ async function removeJob(id, p) {
   if (cx + side > srcW) cx = Math.max(0, srcW - side);
   if (cy + side > srcH) cy = Math.max(0, srcH - side);
   cw = ch = Math.min(side, Math.min(srcW, srcH));
+  // Centering fix (2026-11-30, "RK" ghost): the square used to stay anchored
+  // at the padded top-left corner, so on a wide image the square (sized by
+  // the image height) could not reach the mask's far edge — the sample's
+  // 768x768 crop at (0,0) never covered x 768-1024, where the "RK" tail
+  // sits at x 779-848. The mask covered those letters; LaMa never saw them;
+  // the second pass reuses the same mask/crop, so it could not fix it
+  // either. Center the square on the mask bbox (clamped to the image) so
+  // the crop covers the mask first and sacrifices padding, not masked px.
+  cx = Math.max(0, Math.min(srcW - cw, Math.round(bbox.x + bbox.w / 2 - cw / 2)));
+  cy = Math.max(0, Math.min(srcH - ch, Math.round(bbox.y + bbox.h / 2 - ch / 2)));
+  if (bbox.w > cw || bbox.h > ch) log(id, 'WARNING: mask bbox ' + bbox.w + 'x' + bbox.h + ' is bigger than the ' + cw + 'px inpaint square — mask edges outside the crop will not be painted. (Single-square limit; tiling is the full fix.)');
   const square = { x: cx, y: cy, w: cw, h: ch };
   log(id, 'Inpainting crop ' + square.w + '×' + square.h + ' at (' + square.x + ',' + square.y + ') with Big-LaMa');
   // Crop image -> 512 (bilinear), mask -> 512 (nearest).
