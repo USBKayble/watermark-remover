@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Watermark Remover — Painter Bench</title>
+<meta name="description" content="Inpainting-model bench for the watermark remover: scores painters (LaMa variants) on the same mask, with PSNR/L1 vs the clean sample and YOLO re-detection for residuals.">
+<link rel="stylesheet" href="arena.css">
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.27.0/dist/ort.webgpu.min.js"></script>
+</head>
+<body>
+<h1>Watermark Remover — Painter Bench</h1>
+<p>Scores <strong>inpainters</strong> (painters), not maskers. One fixed mask per image, same for every painter, so painter quality is isolated from masker quality. Same crop → inpaint → paste-back pipeline as the main tool's Remove (with the 2026-11-30 centering fix). Metrics: masked-region PSNR + L1 vs the clean sample scene rendered in-app without the watermark (sample kinds only), full-image PSNR, and YOLO26 re-detection on the result (residual check). The sample is the critical test — that is where the "RK" ghost reproduces.</p>
+<p><a href="arena.html">← Masking arena</a> · <a href="../index.html">Main tool</a> · <a href="arena-README.md">README</a></p>
+<p id="status">Loading…</p>
+
+<h2>1. Images</h2>
+<p>Generate the sample in-app, or load the test images (comic 894×1280, comic-2x 1788×2560, sample-4096 4096×3072). Then run YOLO detect once per image and pick the watermark box per comic image (sample kinds use the exact GT glyph mask, no box needed).</p>
+<button id="generate-sample">Generate sample (1024×768)</button>
+<label>Load image files: <input type="file" id="image-files" accept="image/*" multiple></label>
+<button id="detect-all">Run YOLO26 detect (threshold 0.50)</button>
+<div id="images"></div>
+
+<h2>2. Painters</h2>
+<p>Baseline P0 is the shipped Big-LaMa int4/int8 (37 MB). P1 lama-512-fp16 is the top pick (106.6 MB, full-fp16 compute, no DFT op). P2 lama-fp16 (110.5 MB, dynamic, DFT caveat). P3 lama-manga-fp16 (108.8 MB, comic contrast). P4 lama-dilated (182.8 MB, over band, I/O unverified — the bench verifies its graph at load).</p>
+<div id="painters"></div>
+<button id="run-paint">Run paint bench</button>
+<button id="export-json">Export results JSON</button>
+<button id="copy-results">Copy results summary</button>
+<button id="clear-results">Clear results</button>
+
+<h2>3. Ranking</h2>
+<div id="ranking"></div>
+
+<h2>4. Results</h2>
+<div id="results"><p class="muted">No results yet.</p></div>
+
+<h2>Log</h2>
+<pre id="log"></pre>
+
+<script src="paint.js"></script>
+</body>
+</html>

@@ -527,7 +527,101 @@ encodes of the big encoders (XL1 814 MB, SAM2 Large 910 MB, SAM ViT-B
   YOLO11x-seg (~124 MB), YOLOv9e-seg (~121 MB), YOLOv12x-seg (~129 MB).
 - **Sample-image "RK" ghost (2026-11-30):** Kaleb's own run confirms the
   Nov 29 finding — after Remove, a readable "RK" ghost (tail of
-  "WATERMARK") plus a small "o" remain on the plain gradient. The mask
-  fully covers those letters (verified 51,712 px), so this is the
-  painter (LaMa), not the mask. Second pass did not clear it Nov 29.
-  Under live investigation on the desktop browser run.
+  "WATERMARK") plus a small "o" remain on the plain gradient. CAUSE FOUND
+  2026-11-30 (live repro on his Chrome, WebGPU): it is the inpaint CROP,
+  not the mask and not LaMa — the crop was 768×768 at (0,0) on a
+  1024×768 image, so x 768–1024 was never inpainted, and the "RK" tail
+  sits at x 779–848. The mask fully covers those letters (51,968 px,
+  overlay confirms), LaMa never sees them, and the second pass reuses the
+  same mask/crop so it cannot fix it. FIX (worker 2026-11-30a, commit
+  16cabe28): the crop square is now centred on the mask bbox instead of
+  anchored top-left. Faint traces inside the crop (blue circle, maroon
+  square edge) are genuine LaMa remnants — the painter bench quantifies
+  those. This supersedes the earlier "painter, not mask" reading.
+
+## Phase 4 bench run (2026-11-30, Kaleb's Chrome, WebGPU) — ALL 3 FAILED, no measurements
+
+Results JSON: `masking-arena-results-2026-11-30.json` (12 rows, ranking
+empty). All three failures are fixable harness/URL issues, not model
+verdicts. Fixes landed in arena.js the same day; re-run pending.
+
+- **YOLOv12l-seg — load-failed: "Failed to fetch" on all 4 images.**
+  The GitHub release URL works in curl (302 → release-assets, 200,
+  115,492,136 B) but sends NO Access-Control-Allow-Origin, so a browser
+  fetch from github.io is refused. Fix: re-host the file on a CORS
+  origin (HuggingFace). No CORS mirror found (jsDelivr gh 404 — the
+  file is a release asset, not a repo file; HF search found no
+  yolov12l-seg ONNX). File downloaded locally
+  (`test-tools/yolo-inspect/yolov12l-seg.onnx`, size verified) for the
+  HF upload.
+- **YOLOv8l-seg — inference-failed: "Cannot read properties of
+  undefined (reading 'inputSize')" on all 4 images.** Root cause: the
+  registry had the model but YOLOSEG_CFG did not — runYoloSeg read
+  cfg.inputSize off undefined. Fix: YOLOSEG_CFG entries added for
+  yolov8n-seg, yolov8s-seg, yolov12l-seg, yolov8l-seg (all 640/160/32/80,
+  centred, same as yolov8m-seg). Graph I/O VERIFIED by direct inspection
+  2026-11-30: input "input" [1,3,640,640]; output "output" [1,116,8400];
+  prototypes under the Shape-op-artifact name "onnx::Shape_567"
+  [1,32,160,160]. Fix: runYoloSeg now resolves output names from the
+  live graph by shape (detection = 3-D [1, 4+classes+coeffs, anchors],
+  prototypes = 4-D [1, coeffs, proto, proto]) and fails loudly with a
+  clear reason if no prototype output exists.
+- **SlimSAM-77 — decode-failed on all 4 images: "Invalid rank for
+  input: input_points Got: 3 Expected: 4".** Encoder works (embeddings
+  [1,256,64,64], encode ~8.4–11 s). Fix: two new prompt attempts added
+  to decodeBoxPrompt — input-points-1x1x2x2 (float32 labels) and
+  input-points-1x1x2x2-int64 (int64 labels). Live graph I/O confirmed:
+  encoder pixel_values → image_embeddings + image_positional_embeddings;
+  decoder input_points/input_labels + both embeddings → iou_scores,
+  pred_masks [1,1,3,256,256].
+- **Box picks (verified in the run):** comic-2x watermark Box 2 @0.79
+  (1293,1844), must-not Box 1 @0.83 (717,980) — mustnotBoxIdx=0 as
+  required. Comic 1x: only 1 box, must-not none. Sample-4096: YOLO26
+  found 6 boxes (the diagonal splits into pieces at 4096).
+- **Copy Results button:** works (page reported "Summary copied") but
+  the browser tool could not read the clipboard back (no paste path) —
+  the JSON export is the reliable record. Kaleb uploaded the JSON
+  himself; it matches the browser's download byte-for-byte.
+
+## Painter bench (2026-11-30) — paint.html / paint.js
+
+Separate page for INPAINTERS (the masking arena scores masks; this one
+scores what the painter does with a mask). One fixed mask per image,
+same for every painter. Sample kinds use the exact GT watermark glyph
+mask dilated 3; comic kinds use the stroke-proxy mask inside the picked
+YOLO watermark box. Same crop → inpaint → paste-back pipeline as the
+main tool's Remove (with the 2026-11-30 centering fix). Metrics: masked
+PSNR + L1 vs the clean sample scene rendered in-app without the
+watermark (sample kinds only), full-image PSNR, YOLO26 re-detection on
+the result (residual check). Ranking by mean masked PSNR on sample
+images, desc. Copy Results summary + JSON export, same as the arena.
+
+Registry (all URLs verified HTTP 200, 2026-11-30):
+- **P0 Big-LaMa int4/int8 (shipped baseline, 37 MB)** — dual input
+  image+mask, session option disable_quant_qdq=1, output 0..255.
+- **P1 LaMa big-lama full-fp16 compute, g-ronimo (106.6 MB)** — TOP
+  PICK. Single 4ch input [1,4,512,512], fixed 512, FFTs replaced by
+  matmuls (no DFT op — the safe WebGPU pick). Same weights as the
+  shipped model at ~full precision.
+- **P2 LaMa big-lama weight-only fp16, g-ronimo (110.5 MB)** — single
+  4ch input, dynamic H/W multiples of 32 (fed 512). Still uses DFT ops
+  → likely CPU fallback on WebGPU under ORT 1.27.0.
+- **P3 LaMa manga fp16, Liiesl (108.8 MB)** — single 4ch input, fixed
+  512. Manga-trained contrast test.
+- **P4 LaMa-Dilated, Qualcomm AI Hub (182.8 MB)** — 2.8 MB over band,
+  I/O unverified, no published numbers. The bench verifies its graph
+  at load and tries the dual image+mask feeds per its card.
+
+Painter research (2026-11-30): the 100–180 MB band is almost entirely
+LaMa — the shipped 37 MB model IS big-lama quantized int4/int8
+(othytenk card PSNR 31.4/24.2 dB vs int8-only 36.8/31.2 dB). MAT, ZITS,
+FcF, CoModGAN, PUT, HiFill, WaveFill, EdgeConnect have no ONNX;
+diffusion is out. Video: ProPainter-ONNX fp16 ~128.6 MB is the only
+video-inpainting browser ONNX (non-commercial); E2FGVI-HQ .pth 164.5 MB
+is export-only.
+
+Run brief: load the 4 test images (sample generated in-app; comic,
+comic-2x, sample-4096 as files), run YOLO detect once per image,
+confirm the comic-2x watermark box is Box 2 @0.79, run the paint bench
+with all 5 painters checked, WebGPU, then Copy Results + Export JSON.
+Not yet run — pending after the arena fixes are pushed.

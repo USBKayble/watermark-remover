@@ -483,7 +483,7 @@ const REGISTRY = {
       size_mb_total: 115.5, input_size: [640, 640],
       mobile_compat: 'likely-fine', mobile_note: '115.5 MB weights, under the ~200 MB line.',
       files: [
-        { role: 'single', url: 'https://github.com/sunsmarterjie/yolov12/releases/download/seg/yolov12l-seg.onnx', size_mb: 115.5, note: 'Prebuilt ONNX verified HTTP 200, 115,492,136 B, 2026-11-30. Graph I/O inspected directly (onnxruntime): input images [1,3,640,640]; output0 [1,116,8400], output1 [1,32,160,160] — byte-for-byte the same contract as the registry yolo-seg models; drops into the existing yolo-seg runner with zero harness changes. Raw pre-NMS output (8400 anchors), no built-in NMS.' },
+        { role: 'single', url: 'https://github.com/sunsmarterjie/yolov12/releases/download/seg/yolov12l-seg.onnx', size_mb: 115.5, note: 'Prebuilt ONNX verified HTTP 200, 115,492,136 B, 2026-11-30. Graph I/O inspected directly (onnxruntime): input images [1,3,640,640]; output0 [1,116,8400], output1 [1,32,160,160] — byte-for-byte the same contract as the registry yolo-seg models; drops into the existing yolo-seg runner with zero harness changes. Raw pre-NMS output (8400 anchors), no built-in NMS. CORS: GitHub release assets send NO Access-Control-Allow-Origin, so a browser fetch from github.io FAILS ("Failed to fetch", Phase 4 bench 2026-11-30) — the file must be re-hosted on a CORS origin (HuggingFace) before it can bench.' },
       ],
       preprocess: { resize: 'letterbox to 640x640, keep aspect', normalize: 'divide by 255 (0..1)', pad: '114/255, centred' },
       prompt: { type: 'auto', usage: 'run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks' },
@@ -497,7 +497,7 @@ const REGISTRY = {
       size_mb_total: 184.1, input_size: [640, 640],
       mobile_compat: 'likely-fine', mobile_note: '184.1 MB weights — borderline: 4 MB over the 180 MB band as the registry counts it (175.6 MiB). Bench only if the band is soft.',
       files: [
-        { role: 'single', url: 'https://huggingface.co/mobilint/YOLOv8l-seg/resolve/main/yolov8l-seg.onnx', size_mb: 184.1, note: 'mobilint fp32 export verified HTTP 200, 184,133,676 B, 2026-11-30. I/O NOT inspected — mobilint exports use singular I/O names (input/output) per the yolo11l-seg Phase 3 failure; verify graph I/O before trusting the yolo-seg runner, may need a name mapping.' },
+        { role: 'single', url: 'https://huggingface.co/mobilint/YOLOv8l-seg/resolve/main/yolov8l-seg.onnx', size_mb: 184.1, note: 'mobilint fp32 export verified HTTP 200, 184,133,676 B, 2026-11-30. Graph I/O VERIFIED by direct inspection 2026-11-30 (onnxruntime): input "input" [1,3,640,640]; output "output" [1,116,8400]; prototypes under the Shape-op-artifact name "onnx::Shape_567" [1,32,160,160]. The yolo-seg runner resolves output names from the live graph by shape (added 2026-11-30), so this export now runs.' },
       ],
       preprocess: { resize: 'letterbox to 640x640, keep aspect', normalize: 'divide by 255 (0..1)', pad: '114/255, centred' },
       prompt: { type: 'auto', usage: 'run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks' },
@@ -1263,8 +1263,9 @@ function pickMaskOutput(out) {
 //   (d) (b) + pad point (0,0,-1) per SAM convention
 //   (e) input_points [1,2,2] + input_labels [1,2] (transformers naming,
 //       SAM ViT-B)
-//   (f) (e) with int64 labels
-//   (g) (b) with int64 labels
+//   (h) input_points [1,1,2,2] + input_labels [1,1,2] (transformers
+//       naming, rank-4 — SlimSAM-77)
+//   (i) (h) with int64 labels
 // Optional inputs present in the graph (mask_input, has_mask_input,
 // orig_im_size) are supplied with SAM defaults. For SAM2 (`sam2` true)
 // the decoder returns 3 masks [1,3,256,256] — the highest-IoU plane is
@@ -1302,6 +1303,23 @@ async function decodeBoxPrompt(decSession, decInfo, embFeeds, box1024, img, mode
     kind: 'input-points-2x2-int64', feeds: {
       input_points: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2], [1, 2, 2]),
       input_labels: new ort.Tensor('int64', new BigInt64Array([2n, 3n]), [1, 2]),
+    },
+  });
+  // (h)/(i) added 2026-11-30 (Phase 4 bench): SlimSAM-77's transformers
+  // decoder wants rank-4 input_points ("Invalid rank for input:
+  // input_points Got: 3 Expected: 4") — the rank-3 attempts above all
+  // fail, the encoder works fine. Rank-4 point_coords (c) already exists;
+  // these are the same shape with the transformers input names.
+  attempts.push({
+    kind: 'input-points-1x1x2x2', feeds: {
+      input_points: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2], [1, 1, 2, 2]),
+      input_labels: new ort.Tensor('float32', [2, 3], [1, 1, 2]),
+    },
+  });
+  attempts.push({
+    kind: 'input-points-1x1x2x2-int64', feeds: {
+      input_points: new ort.Tensor('float32', [box1024.x1, box1024.y1, box1024.x2, box1024.y2], [1, 1, 2, 2]),
+      input_labels: new ort.Tensor('int64', new BigInt64Array([2n, 3n]), [1, 1, 2]),
     },
   });
   attempts.push({
@@ -1505,6 +1523,31 @@ const YOLOSEG_CFG = {
     letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
     out0: 'output0', out1: 'output1',
   },
+  // Added 2026-11-30 (Phase 4 bench failures): the registry had these four
+  // models but YOLOSEG_CFG did not — runYoloSeg read cfg.inputSize off
+  // undefined and every image failed with "Cannot read properties of
+  // undefined (reading 'inputSize')". All four are 640-input Ultralytics
+  // -seg exports with the same contract as yolov8m-seg.
+  'yolov8n-seg': {
+    inputSize: 640, protoSize: 160, coeffs: 32, classes: 80,
+    letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
+  'yolov8s-seg': {
+    inputSize: 640, protoSize: 160, coeffs: 32, classes: 80,
+    letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
+  'yolov12l-seg': {
+    inputSize: 640, protoSize: 160, coeffs: 32, classes: 80,
+    letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
+  'yolov8l-seg': {
+    inputSize: 640, protoSize: 160, coeffs: 32, classes: 80,
+    letterbox: 'centred', scoreMin: 0.25, nmsIoU: 0.7, inputName: 'images',
+    out0: 'output0', out1: 'output1',
+  },
 };
 function yoloSegLetterbox(rgba, srcW, srcH, cfg) {
   const S = cfg.inputSize;
@@ -1531,11 +1574,28 @@ async function runYoloSeg(model, img, session, resolvedInputName) {
   const { input, rect } = yoloSegLetterbox(img.rgba, img.w, img.h, cfg);
   const out = await session.run({ [inputName]: new ort.Tensor('float32', input, [1, 3, cfg.inputSize, cfg.inputSize]) });
   const runMs = Math.round(performance.now() - t0);
-  // Derive the post-processing shape from the LIVE tensors, not the
-  // registry — a third-party export (e.g. YOLO11l-seg via mobilint) may
-  // differ. Loud log on any mismatch; the derived values win.
-  const t0d = out[cfg.out0].dims, t1d = out[cfg.out1].dims;
-  log(model.id + ' live outputs: ' + cfg.out0 + ' [' + t0d.join(',') + '], ' + cfg.out1 + ' [' + t1d.join(',') + '] (input "' + inputName + '")');
+  // Resolve output names from the LIVE graph (third-party exports may name
+  // them differently — e.g. mobilint yolov8l-seg uses singular 'input' /
+  // 'output'). Prefer the registry names; else pick by shape: the detection
+  // output is 3-D [1, 4+classes+coeffs, anchors], the prototype output is
+  // 4-D [1, coeffs, protoSize, protoSize]. If no prototype output exists
+  // the export cannot produce masks — fail loudly with that reason instead
+  // of a cryptic undefined read.
+  const outNames = Object.keys(out);
+  let out0Name = outNames.includes(cfg.out0) ? cfg.out0 : null;
+  let out1Name = outNames.includes(cfg.out1) ? cfg.out1 : null;
+  if (!out0Name || !out1Name) {
+    for (const n of outNames) {
+      const d = out[n].dims;
+      if (!out0Name && d.length === 3 && d[1] === 4 + (cfg.classes || 80) + (cfg.coeffs || 32)) out0Name = n;
+      if (!out1Name && d.length === 4 && d[1] === (cfg.coeffs || 32) && d[2] === d[3]) out1Name = n;
+    }
+    log(model.id + ': output names resolved from live graph — out0 "' + cfg.out0 + '" -> "' + out0Name + '", out1 "' + cfg.out1 + '" -> "' + out1Name + '" (record this).');
+  }
+  if (!out0Name) throw new Error('no detection output found in graph outputs [' + outNames.join(', ') + '] — cannot run this export');
+  if (!out1Name) throw new Error('no prototype output in graph outputs [' + outNames.join(', ') + '] — this export cannot produce masks (prototypes are internal, not exposed as an output)');
+  const t0d = out[out0Name].dims, t1d = out[out1Name].dims;
+  log(model.id + ' live outputs: ' + out0Name + ' [' + t0d.join(',') + '], ' + out1Name + ' [' + t1d.join(',') + '] (input "' + inputName + '")');
   const eff = Object.assign({}, cfg);
   if (t1d.length === 4) {
     eff.coeffs = t1d[1]; eff.protoSize = t1d[2];
@@ -1545,7 +1605,7 @@ async function runYoloSeg(model, img, session, resolvedInputName) {
   if (eff.coeffs !== cfg.coeffs || eff.protoSize !== cfg.protoSize || eff.classes !== cfg.classes) {
     log(model.id + ' CONFIG OVERRIDE from live graph: coeffs ' + cfg.coeffs + '->' + eff.coeffs + ', protoSize ' + cfg.protoSize + '->' + eff.protoSize + ', classes ' + cfg.classes + '->' + eff.classes + ' (registry was wrong for this export — record this).');
   }
-  const pred = out[cfg.out0].data, protos = out[cfg.out1].data;
+  const pred = out[out0Name].data, protos = out[out1Name].data;
   const S = eff.inputSize, P = eff.protoSize, C = eff.coeffs;
   const N = pred.length / (4 + eff.classes + C);
   const cand = [];
