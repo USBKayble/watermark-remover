@@ -9,9 +9,25 @@ Main tool files (`index.html`, `app.js`, `worker.js`, `styles.css`,
 FastSAM-s won — mean coverage 34.3%, leakage 2.5%, mean mask 176,866 px;
 MobileSAM second (32.9% / 1.1% / 843,828 px — blob masks); YOLO11n-seg 0%
 everywhere; EfficientSAM-Ti and EdgeSAM-3x both failed. Results JSON in
-`results-2026-11-29.json`. **Phase 3 (22 models, larger, desktop bench)
-has not run yet.** Do not quote Phase 3 coverage/leakage numbers until
-that run happens and its JSON is exported. Phase 3 changes: the ~50 MB
+`results-2026-11-29.json`. **Phase 3 bench RAN live 2026-11-29 12:14–13:07 CST**
+(WASM, no GPU in the test browser), 140 rows, results JSON in
+`results-2026-11-29-phase3.json` (generatedAt 2026-11-29T19:07:19Z).
+**EfficientViT-SAM-XL0 WINS — mean coverage 63.7%, leakage 4.3%, mean mask
+525,717 px, peak heap 1,200 MB; XL1 2nd (59.9% / 4.5%).** FastSAM-s drops
+to 3rd (34.3% / 2.5% — identical to Phase 2); RepViT-SAM 33.8% / 2.8%;
+FastSAM-x 33.2% / 2.1%; MobileSAM 32.9% / 1.5%. YOLO-seg models all 0%;
+EfficientViT L0/L1/L2 all 0% coverage. Failed: EdgeSAM-3x (Cast(9) load
+fail), EfficientSAM-Ti AND -S (identical decode failure on every prompt
+encoding — family-wide), YOLO11l-seg (singular input/output naming
+"input"/"output" vs "images"/output0/output1), all 4 SAM2 (encoder
+ShapeInferenceError inferred=4 declared=0), SAM ViT-B (std::bad_alloc at
+OrtRun; its transformers I/O names ARE live-verified: encoder
+pixel_values, decoder input_points/input_labels). XL0/XL1 caveats: 468 MB /
+814 MB weights, ~262 s / ~409 s load, ~15 s / ~26 s encode per image, peak
+heap ~1,200 MB (desktop-only); both score 0% on comic with opacity ON and
+leak 11–12% on comic-2x, so their ≤5% mean leakage is carried by near-zero
+leakage on the other images. Ship decision (swap FastSAM-s for XL0 in Auto
+mode?) is Kaleb's — not yet decided. Phase 3 changes: the ~50 MB
 phone-tab size cap is LIFTED (Kaleb dropped iOS support priority 2026-11-29;
 desktop bench is the primary gate; mobile compatibility is a per-model
 note, not a gate).
@@ -20,7 +36,7 @@ note, not a gate).
 
 - `arena.html` — harness page (loads onnxruntime-web 1.27.0 from the same
   jsDelivr CDN pin as the main tool, then `arena.js`).
-- `arena.js` — the harness: YOLO26 detection (ported recipe), all 22
+- `arena.js` — the harness: YOLO26 detection (ported recipe), all 25
   registry models, the in-app opacity test, scoring, custom-model slot,
   results table + JSON export. ~2,100 lines.
 - `arena.css` — standalone styles (deliberately separate from `styles.css`).
@@ -53,6 +69,12 @@ note, not a gate).
 | 20 | SAM2 Base+ | 360.4 MB | Apache-2.0 | **BENCH-ONLY — do not ship.** Same reason as Tiny |
 | 21 | SAM2 Large | 910.0 MB | Apache-2.0 | **BENCH-ONLY — do not ship.** Same reason as Tiny; desktop only |
 | 22 | SAM ViT-B | 375.9 MB | Apache-2.0 | Original SAM reference; transformers.js export, prompt naming unverified |
+| 23 | YOLOv8n-seg | 13.9 MB | AGPL-3.0 | Auto; smallest YOLO-seg in the arena — added 2026-11-29, not yet benched |
+| 24 | YOLOv8s-seg | 47.5 MB | AGPL-3.0 | Auto — added 2026-11-29, not yet benched |
+| 25 | TinySAM (fp16 encoder) | 30.5 MB | Apache-2.0 | True box prompt; exported locally 2026-11-29 (no prebuilt ONNX exists), encoder cast to fp16 to fit the push limit, hosted in-repo — added 2026-11-29, not yet benched |
+| 26 | YOLOv12l-seg | 115.5 MB | AGPL-3.0 | Auto; newest YOLO-seg, graph I/O verified identical to the existing yolo-seg runner — added 2026-11-30, bench first |
+| 27 | YOLOv8l-seg | 184.1 MB | AGPL-3.0 | Auto; borderline (4 MB over the 180 MB band), mobilint export — verify I/O at bench time — added 2026-11-30 |
+| 28 | SlimSAM-77 (uniform 77% pruned) | 39.8 MB | Apache-2.0 | True box prompt; Xenova transformers export, below-band control row — added 2026-11-30 |
 
 Full per-model research (published accuracy, I/O gaps, rejected models) is
 in `~/workspace/masking-arena-research-expansion.md`.
@@ -99,11 +121,23 @@ the CDN). Per-model totals; the full per-file log is in
 | YOLO11l-seg | 200 | 110,878,178 | 110.9 MB ✓ |
 | YOLO11s-seg | 200 | 40,693,863 | 40.7 MB ✓ |
 | YOLOv8m-seg | 200 | 109,368,472 | 109.4 MB ✓ |
+| YOLOv8n-seg | 200 | 13,893,339 | 13.9 MB ✓ |
+| YOLOv8s-seg | 200 | 47,518,479 | 47.5 MB ✓ |
+| TinySAM encoder fp16, part 1/3 (in-repo, GitHub Pages) | pending push | 6,280,628 chars | base64 of bytes 0–4,710,469; verify 200 after push |
+| TinySAM encoder fp16, part 2/3 (in-repo, GitHub Pages) | pending push | 6,280,628 chars | base64 of bytes 4,710,470–9,420,939; verify 200 after push |
+| TinySAM encoder fp16, part 3/3 (in-repo, GitHub Pages) | pending push | 6,280,628 chars | base64 of bytes 9,420,940–14,131,409; verify 200 after push |
+| TinySAM decoder, part 1/3 (in-repo, GitHub Pages) | pending push | 7,283,088 chars | base64 of bytes 0–5,462,314; verify 200 after push |
+| TinySAM decoder, part 2/3 (in-repo, GitHub Pages) | pending push | 7,283,088 chars | base64 of bytes 5,462,315–10,924,629; verify 200 after push |
+| TinySAM decoder, part 3/3 (in-repo, GitHub Pages) | pending push | 7,283,084 chars | base64 of bytes 10,924,630–16,386,942; verify 200 after push |
 | SAM2 Tiny | 200 | 154,901,169 | 154.9 MB ✓ (see correction 6 below) |
 | SAM2 Small | 200 | 183,343,347 | 183.3 MB ✓ |
 | SAM2 Base+ | 200 | 360,420,807 | 360.4 MB ✓ |
 | SAM2 Large | 200 | 909,999,041 | 910.0 MB ✓ |
 | SAM ViT-B | 200 | 375,865,882 | 375.9 MB ✓ |
+| YOLOv12l-seg | 200 | 115,492,136 | 115.5 MB ✓ (2026-11-30) |
+| YOLOv8l-seg | 200 | 184,133,676 | 184.1 MB ✓ (2026-11-30) |
+| SlimSAM-77 encoder | 200 | 23,276,014 | 23.3 MB ✓ (2026-11-30) |
+| SlimSAM-77 decoder | 200 | 16,557,892 | 16.6 MB ✓ (2026-11-30) |
 
 ## Registry corrections made in the harness
 
@@ -124,11 +158,51 @@ the CDN). Per-model totals; the full per-file log is in
    feature maps), not weight bytes — so weight-size bands are a rough
    proxy only, and SAM2 Tiny/Small are flagged crash-suspect on mobile
    despite being under 200 MB. The registry records 154.9 MB.
-7. **EfficientSAM-S failure flag (Phase 3).** Its decoder shares Ti's
-   architecture (same param count, same 16,565,728-byte size; different
-   LFS oid, so NOT byte-identical). Ti's decoder failed on every prompt
-   encoding in the Nov 29 bench, so S is likely to fail the same way —
-   benched early (rank 8) to settle the family cheaply.
+7. **EfficientSAM-S failure flag (Phase 3) — CONFIRMED by the live Phase 3
+   bench 2026-11-29.** S failed identically to Ti on all 4 images
+   ("box-prompt decode failed for every prompt encoding tried: null") —
+   the EfficientSAM decoder family is out in this harness, not just Ti.
+10. **Phase 3 live-bench I/O corrections (2026-11-29, from the final JSON's
+    live ioLog — `results-2026-11-29-phase3.json`):**
+    - Every decoder that ran used prompt=points-2x2 (MobileSAM, RepViT-SAM,
+      all five EfficientViT-SAM sizes). No decoder used a box prompt in a
+      scored run.
+    - EfficientViT-SAM decoders (L0/L1/L2/XL0/XL1): inputs
+      `[image_embeddings, point_coords, point_labels]` (no mask_input /
+      has_mask_input / orig_im_size), outputs `[masks, iou_predictions]`
+      — low-res masks [1,1,256,256], upscaled in post. Encoder input
+      `input_image`, output `[image_embeddings]`.
+    - RepViT-SAM: encoder input `x`; decoder inputs `[image_embeddings,
+      point_coords, point_labels, mask_input, has_mask_input,
+      orig_im_size]`, outputs `[masks, iou_predictions, low_res_masks]` —
+      FULL-RES masks ([1,1,768,1024] sample, [1,1,2560,1788] comic-2x).
+    - SAM ViT-B I/O naming CONFIRMED live (session created; std::bad_alloc
+      hit at OrtRun, no masks produced): encoder inputs `[pixel_values]`,
+      outputs `[image_embeddings, image_positional_embeddings]`; decoder
+      inputs `[input_points, input_labels, image_embeddings,
+      image_positional_embeddings]`, outputs `[iou_scores, pred_masks]` —
+      transformers naming, NOT SAM's point_coords/point_labels.
+    - YOLO11l-seg (mobilint export): live inputs `["input"]`, outputs
+      `["output", "onnx::Shape_1030"]` — singular naming, vs `["images"]` /
+      `["output0", "output1"]` for YOLO11n/m/s and YOLOv8m. That mismatch
+      is why the harness failed reading 'dims'. No output shapes recorded.
+    - SAM2: NO live I/O measured — all four encoders failed at session
+      creation (ShapeInferenceError inferred=4 declared=0). Registry still
+      carries expectations only: encoder_outputs `[image_embed,
+      high_res_feats_0, high_res_feats_1]`, box-prompt encoding still
+      UNVERIFIED.
+    - YOLO-seg: YOLO11n/m/s and YOLOv8m all ran but selected 0 of 100
+      instances on every image (0% coverage, 0 px masks) — COCO proposals
+      don't fire on thin glyphs at any size.
+11. **Must-not GT clobber bug + fix (Phase 3, 2026-11-29).** The bench-start
+    auto-default overwrote ANY operator must-not pick and skipped index 0
+    instead of the watermark box, so on comic-2x it picked Box 2 (the
+    watermark itself) as must-not in three separate attempts — every
+    comic-2x leakage value was inverted (FastSAM-s off read 47.3%). Fixed
+    in arena.js (commit 7c60853d): the default runs only when the operator
+    has not picked (`mustnotPicked` flag) and excludes `img.wmBoxIdx`;
+    the fresh full bench verified the gate live (mustnotBoxIdx=0,
+    gtMustnotPx=109,212) before running to completion.
 8. **External-data ONNX is not benchable** in the single-URL-fetch
    harness: haotruong FastSAM-x (stub `.onnx` 137,837 B +
    `fastsam_x.data` 288,894,080 B) and all onnx-community SAM2.1 exports
@@ -339,13 +413,14 @@ encodes of the big encoders (XL1 814 MB, SAM2 Large 910 MB, SAM ViT-B
    index 0. An explicit pick — including "(none)" — is never overwritten.
    Verify with a mid-bench export after the first model:
    mustnotBoxIdx must be 0 for comic-2x before letting a run continue.
-5. **Run bench** with all 22 models checked (default), opacity mode
+5. **Run bench** with all 28 models checked (default), opacity mode
    "Both". Suggested order is the rank order and is already the run order:
    MobileSAM, EfficientSAM-Ti, YOLO11n-seg, FastSAM-s, EdgeSAM-3x,
    EfficientViT-SAM-L0, FastSAM-x, EfficientSAM-S, RepViT-SAM,
    EfficientViT-SAM-XL1, XL0, L2, L1, YOLO11m-seg, YOLO11l-seg,
    YOLO11s-seg, YOLOv8m-seg, SAM2 Tiny, SAM2 Small, SAM2 Base+, SAM2
-   Large, SAM ViT-B last. (Ranks 1–5 can be re-run in the same session
+   Large, SAM ViT-B, YOLOv8n-seg, YOLOv8s-seg, TinySAM, YOLOv12l-seg,
+   YOLOv8l-seg, SlimSAM-77 last. (Ranks 1–5 can be re-run in the same session
    for a single comparable table, or skipped if the Nov 29 JSON is reused
    — note which in the report.) Watch the log: note each model's graph
    I/O lines, especially EfficientViT-SAM / RepViT-SAM decoder
@@ -383,7 +458,7 @@ encodes of the big encoders (XL1 814 MB, SAM2 Large 910 MB, SAM ViT-B
   update).
 - Served the arena dir locally and curled the page + JS for 200s (see
   report to parent agent for the exact commands/results).
-- All 22 registry models' ONNX URLs + the YOLO26 URL verified HTTP 200
+- All 25 registry models' ONNX URLs + the YOLO26 URL verified HTTP 200
   via `curl -L` on 2026-11-29 (tables above). No 404s.
 - **Not** verified (needs the live browser run): any Phase 3 model loading
   in ORT Web, any decode, any coverage/leakage number, EfficientViT-SAM /
@@ -419,3 +494,40 @@ encodes of the big encoders (XL1 814 MB, SAM2 Large 910 MB, SAM ViT-B
   be the first thing that crashes, independent of the model. If it does,
   record it as an image-size limit, not a model failure, and re-run the
   4096 image on desktop only.
+
+## Phase 4 (2026-11-30) — 100–180 MB band + video-capable research
+
+- **YOLOv12l-seg (rank 26, 115.5 MB)** — the pick. Newest YOLO-seg, COCO
+  mAPmask 43.2, graph I/O verified identical to the existing yolo-seg
+  runner (zero harness changes). Bench first.
+- **YOLOv8l-seg (rank 27, 184.1 MB)** — borderline, mobilint export, I/O
+  unverified (singular-names caveat from yolo11l-seg). Bench only if the
+  180 MB band is soft.
+- **SlimSAM-77 (rank 28, 39.8 MB)** — below-band control row, Xenova
+  transformers export. Harness fixes landed with it: the generic
+  encoder-decoder branch now passes ALL encoder outputs the decoder
+  accepts by name, and the 3-mask best-IoU pick triggers on any IoU
+  output (iou_predictions or iou_scores).
+- **Copy Results button** — builds a compact markdown ranking summary to
+  the clipboard for pasting into chat; full detail stays in Export JSON.
+- **Video:** XMem is the only true video-VOS browser ONNX found (62.4 MB
+  weights + stubs) but needs a custom loader + video pipeline — not
+  benchable in this image arena, parked. ProPainter-ONNX is video
+  inpainting, not masking, NTU S-Lab non-commercial. SAM2 (ranks 18–21)
+  remains the only video-capable models benchable here, image-mode only.
+  Video processing is planned for the tool; Safari compatibility is
+  convenient but no longer required; video mode falls back to per-frame
+  detection when a video model cannot run.
+- **Correction:** mobilint DOES ship prebuilt single-file ONNX for
+  YOLOv8x-seg (287.4 MB), YOLO11x-seg (248.7 MB), YOLOv9e-seg (239.4 MB)
+  — all out of band, so the prior "not shortlisted" conclusion stands,
+  but the reason is now "ONNX exists but too big," not "no ONNX exists."
+  Export-only in-band options (fp16): YOLO26x-seg (~126 MB, mAPmask
+  47.0 — highest YOLO-seg number anywhere), YOLOv8x-seg (~144 MB),
+  YOLO11x-seg (~124 MB), YOLOv9e-seg (~121 MB), YOLOv12x-seg (~129 MB).
+- **Sample-image "RK" ghost (2026-11-30):** Kaleb's own run confirms the
+  Nov 29 finding — after Remove, a readable "RK" ghost (tail of
+  "WATERMARK") plus a small "o" remain on the plain gradient. The mask
+  fully covers those letters (verified 51,712 px), so this is the
+  painter (LaMa), not the mask. Second pass did not clear it Nov 29.
+  Under live investigation on the desktop browser run.

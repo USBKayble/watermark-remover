@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Masking Model Arena — Watermark Remover bench harness</title>
-<meta name="description" content="Bench harness for watermark-masking models. Not part of the main tool. Compares 22 models — MobileSAM, EfficientSAM-Ti, YOLO11n-seg, FastSAM-s, EdgeSAM-3x (bench-only), EfficientViT-SAM family, FastSAM-x, EfficientSAM-S, RepViT-SAM, bigger YOLO-seg variants, SAM2 (bench-only) and SAM ViT-B — on the same images with the same YOLO26 boxes.">
+<meta name="description" content="Bench harness for watermark-masking models. Not part of the main tool. Compares 28 models — MobileSAM, EfficientSAM-Ti, YOLO11n-seg, FastSAM-s, EdgeSAM-3x (bench-only), EfficientViT-SAM family, FastSAM-x, EfficientSAM-S, RepViT-SAM, bigger YOLO-seg variants, YOLOv8n/s/l-seg, YOLOv12l-seg, SAM2 (bench-only), SAM ViT-B, TinySAM and SlimSAM-77 — on the same images with the same YOLO26 boxes.">
 <link rel="stylesheet" href="arena.css">
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.27.0/dist/ort.webgpu.min.js"></script>
 </head>
@@ -54,6 +54,7 @@
     <div class="btn-row">
       <button id="run-bench" type="button" class="btn-primary">Run bench</button>
       <button id="export-json" type="button">Export results JSON</button>
+      <button id="copy-results" type="button">Copy results summary</button>
       <button id="clear-results" type="button">Clear results</button>
     </div>
   </section>
