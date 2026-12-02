@@ -521,6 +521,107 @@ const REGISTRY = {
       mask_from_output: 'pick best-IoU mask; threshold mask logits at 0, upsample to original image size',
       accuracy: { coco_gtbox_miou: null, note: 'No published GT-box mIoU found. Downstream docs admit weakness on thin structures, camouflaged objects, fine boundaries like hair — exactly the glyph task. Expect weak; control row only.' },
     },
+    // --- Phase 5: SAM3 (2026-12-02) ---
+    // SAM3 (Meta, released 2026-11-20, ~860M params) is the first bench
+    // model that can find a watermark WITHOUT a YOLO box: its text
+    // workflow detects + segments every instance of a text concept.
+    // Local CPU smoke test (rusen int8, 2026-12-02, onnxruntime 1.32):
+    // prompt "watermark" on the comic found the "@ba.annan" handle
+    // (0.709) AND the red "Ba.annan" signature at the bottom edge (0.673),
+    // and did NOT touch the "coins on blood?" must-not bubble; on the
+    // 4096 sample it returned 0 detections. The box workflow is the
+    // control: same model, YOLO box as prompt, comparable to XL0/FastSAM.
+    // LICENCE: SAM License (Meta), NOT open-source — all SAM3 rows are
+    // bench-only. Do not ship SAM3 as the default masker without a
+    // licence check.
+    {
+      id: 'sam3-box', rank: 29, kind: 'sam3-box', bench_only: true,
+      bench_only_reason: 'SAM License (Meta) is not open-source — bench to measure, do not ship as the default masker without a licence check',
+      label: 'SAM3 box-prompt (int8, Autognosi)', license: 'SAM License (Meta)',
+      size_mb_total: 493, input_size: [1008, 1008],
+      mobile_compat: 'mobile-out', mobile_note: '493 MB weights. Desktop bench only.',
+      files: [
+        { role: 'tracker-encoder', url: 'https://huggingface.co/Autognosi/sam3-onnx-vulkan/resolve/main/tracker_vision_encoder/model.onnx', dataUrl: 'https://huggingface.co/Autognosi/sam3-onnx-vulkan/resolve/main/tracker_vision_encoder/model.onnx.data', size_mb: 483, note: 'External-data model: .onnx stub 5,028,195 B + model.onnx.data (~483 MB). Graph I/O verified locally 2026-12-02 (onnx): pixel_values [1,3,1008,1008] -> image_embeddings_0 [1,32,288,288], _1 [1,64,144,144], _2 [1,256,72,72]. External location is literally "model.onnx.data". Loaded via the externalData session option (see loadSam3Box).' },
+        { role: 'prompt-decoder', url: 'https://huggingface.co/Autognosi/sam3-onnx-vulkan/resolve/main/prompt_decoder/model.onnx', dataUrl: 'https://huggingface.co/Autognosi/sam3-onnx-vulkan/resolve/main/prompt_decoder/model.onnx.data', size_mb: 10, note: 'External-data model: .onnx stub 677,693 B + model.onnx.data (~10 MB). Graph I/O verified locally 2026-12-02: image_embeddings_0/1/2 + input_points [1,1,N,2] float32 + input_labels [1,1,N] int64 -> pred_masks [1,1,4,288,288], iou_scores [1,1,4], object_score_logits [1,1,1].' },
+      ],
+      preprocess: { resize: 'STRETCH to 1008x1008 (aspect NOT preserved, per Autognosi reference)', normalize: '(x/255 - 0.5)/0.5, float32', pad: 'none' },
+      prompt: { type: 'box', encoding: 'two corner points, labels [2,3] int64, coords scaled to the 1008 frame' },
+      decoder_inputs: ['image_embeddings_0', 'image_embeddings_1', 'image_embeddings_2', 'input_points', 'input_labels'],
+      decoder_outputs: ['pred_masks [1,1,4,288,288]', 'iou_scores [1,1,4]', 'object_score_logits [1,1,1]'],
+      mask_from_output: 'Autognosi pick: stability check on token 0 (inner/outer >= 0.98 at +/-0.05), else best of tokens 1-3 by IoU; threshold logits at 0; bilinear upsample to original image size',
+    },
+    {
+      id: 'sam3-text-watermark', rank: 30, kind: 'sam3-text', bench_only: true,
+      bench_only_reason: 'SAM License (Meta) is not open-source — bench to measure, do not ship as the default masker without a licence check',
+      label: "SAM3 text 'watermark' (int8, no box)", license: 'SAM License (Meta)',
+      size_mb_total: 889, input_size: [1008, 1008],
+      mobile_compat: 'mobile-out', mobile_note: '889 MB weights. Desktop bench only.',
+      files: [
+        { role: 'vision', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_image_encoder.onnx', size_mb: 466, note: 'Single-file int8, 488,260,684 B. Input image uint8 [3,1008,1008] (NO batch dim). Outputs vision_pos_enc_0/1/2 + backbone_fpn_0/1/2, all [1,256,...]. Graph I/O verified live 2026-12-02.' },
+        { role: 'text', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_language_encoder.onnx', size_mb: 387, note: 'Single-file int8, 406,087,074 B. Input tokens int32 [1,32] (README says int64 — the graph says int32). Outputs text_attention_mask [1,32] bool, text_memory [32,1,256], text_embeds [32,1,1024]. Graph I/O verified live 2026-12-02.' },
+        { role: 'detector', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_decoder.onnx', size_mb: 35, note: 'Single-file int8, 36,369,646 B. Graph I/O verified live 2026-12-02: inputs original_height/width int32 scalars, vision_pos_enc_2, backbone_fpn_0/1/2, language_mask [1,32] bool, language_features [32,1,256], box_coords [1,1,4] float32 zeros, box_labels [1,1] int32 ones, box_masks [1,1] bool ones; outputs boxes [N,4], scores [N], masks [N,1,H,W] bool at ORIGINAL resolution (already thresholded).' },
+      ],
+      prompt: 'watermark',
+      promptTokens: [49406, 2505, 2110, 49407, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      promptTokensNote: 'CLIP BPE: water(2505) + mark</w>(2110). Verified two ways 2026-12-02: HF tokenizers on Autognosi tokenizer.json, and rusen clip_tokenizer.json encoder map. Format per rusen README: [START=49406, ...bpe..., END=49407, 0-pad to 32]. Tokens are int32 for this graph.',
+      preprocess: { resize: 'STRETCH to 1008x1008, bilinear', normalize: 'none — uint8 0..255 straight in', pad: 'none' },
+      detectionThreshold: 0.5,
+      mask_from_output: 'scores > 0.5 (Autognosi default), union the kept bool masks (already full-res); cap at top 10 by score (see runSam3Text — a broad prompt can return 200 full-res masks, which is a memory hazard, esp. on the 4096 image)',
+    },
+    {
+      id: 'sam3-text-logo', rank: 31, kind: 'sam3-text', bench_only: true,
+      bench_only_reason: 'SAM License (Meta) is not open-source — bench to measure, do not ship as the default masker without a licence check',
+      label: "SAM3 text 'logo' (int8, no box)", license: 'SAM License (Meta)',
+      size_mb_total: 889, input_size: [1008, 1008],
+      mobile_compat: 'mobile-out', mobile_note: '889 MB weights. Desktop bench only.',
+      files: [
+        { role: 'vision', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_image_encoder.onnx', size_mb: 466, note: 'Same file as sam3-text-watermark (browser-cached after first load).' },
+        { role: 'text', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_language_encoder.onnx', size_mb: 387, note: 'Same file as sam3-text-watermark.' },
+        { role: 'detector', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_decoder.onnx', size_mb: 35, note: 'Same file as sam3-text-watermark.' },
+      ],
+      prompt: 'logo',
+      promptTokens: [49406, 5750, 49407, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      promptTokensNote: 'CLIP BPE: logo</w>(5750). Verified the same two ways as the watermark tokens.',
+      preprocess: { resize: 'STRETCH to 1008x1008, bilinear', normalize: 'none — uint8 0..255 straight in', pad: 'none' },
+      detectionThreshold: 0.5,
+      mask_from_output: 'scores > 0.5, union the kept bool masks (already full-res); cap at top 10 by score',
+    },
+    {
+      id: 'sam3-text-text', rank: 32, kind: 'sam3-text', bench_only: true,
+      bench_only_reason: 'SAM License (Meta) is not open-source — bench to measure, do not ship as the default masker without a licence check',
+      label: "SAM3 text 'text' (int8, no box)", license: 'SAM License (Meta)',
+      size_mb_total: 889, input_size: [1008, 1008],
+      mobile_compat: 'mobile-out', mobile_note: '889 MB weights. Desktop bench only.',
+      files: [
+        { role: 'vision', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_image_encoder.onnx', size_mb: 466, note: 'Same file as sam3-text-watermark (browser-cached after first load).' },
+        { role: 'text', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_language_encoder.onnx', size_mb: 387, note: 'Same file as sam3-text-watermark.' },
+        { role: 'detector', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_decoder.onnx', size_mb: 35, note: 'Same file as sam3-text-watermark.' },
+      ],
+      prompt: 'text',
+      promptTokens: [49406, 4160, 49407, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      promptTokensNote: 'CLIP BPE: text</w>(4160). Verified the same two ways as the watermark tokens. Broad prompt — expect it to also grab the must-not title/caption (high leakage); it is the control for "does the concept need to be watermark-specific".',
+      preprocess: { resize: 'STRETCH to 1008x1008, bilinear', normalize: 'none — uint8 0..255 straight in', pad: 'none' },
+      detectionThreshold: 0.5,
+      mask_from_output: 'scores > 0.5, union the kept bool masks (already full-res); cap at top 10 by score',
+    },
+    {
+      id: 'sam3-text-watermark-text', rank: 33, kind: 'sam3-text', bench_only: true,
+      bench_only_reason: 'SAM License (Meta) is not open-source — bench to measure, do not ship as the default masker without a licence check',
+      label: "SAM3 text 'watermark text' (int8, no box)", license: 'SAM License (Meta)',
+      size_mb_total: 889, input_size: [1008, 1008],
+      mobile_compat: 'mobile-out', mobile_note: '889 MB weights. Desktop bench only.',
+      files: [
+        { role: 'vision', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_image_encoder.onnx', size_mb: 466, note: 'Same file as sam3-text-watermark (browser-cached after first load).' },
+        { role: 'text', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_language_encoder.onnx', size_mb: 387, note: 'Same file as sam3-text-watermark.' },
+        { role: 'detector', url: 'https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_decoder.onnx', size_mb: 35, note: 'Same file as sam3-text-watermark.' },
+      ],
+      prompt: 'watermark text',
+      promptTokens: [49406, 2505, 2110, 4160, 49407, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      promptTokensNote: 'CLIP BPE: water(2505) + mark</w>(2110) + text</w>(4160). Verified the same two ways as the watermark tokens. Two-word phrase — tests whether a more specific phrase beats the single word.',
+      preprocess: { resize: 'STRETCH to 1008x1008, bilinear', normalize: 'none — uint8 0..255 straight in', pad: 'none' },
+      detectionThreshold: 0.5,
+      mask_from_output: 'scores > 0.5, union the kept bool masks (already full-res); cap at top 10 by score',
+    },
   ],
 };
 
@@ -1474,9 +1575,209 @@ async function loadEncoderDecoder(model) {
   };
 }
 function releaseSessions(s) {
-  for (const k of ['encoder', 'decoder', 'session']) {
+  for (const k of ['encoder', 'decoder', 'session', 'vision', 'text', 'detector']) {
     try { if (s && s[k] && s[k].release) s[k].release(); } catch (e) { /* ignore */ }
   }
+}
+
+// ---------------------------------------------------------------- SAM3 (Phase 5, 2026-12-02)
+// Two workflows, both verified end-to-end on CPU (onnxruntime 1.32.0)
+// BEFORE this code was written — see the registry notes for the numbers.
+// Shared preprocessing (Autognosi reference): STRETCH to 1008x1008.
+// The box workflow normalises (x/255 - 0.5)/0.5; the text workflow's
+// vision encoder takes uint8 straight in (no normalisation, no batch dim).
+function sam3EncodeInput(rgba, srcW, srcH) {
+  const S = 1008, plane = S * S;
+  const input = new Float32Array(3 * plane);
+  const small = resizeRGBA(rgba, srcW, srcH, S, S);
+  for (let i = 0; i < plane; i++) {
+    input[i] = (small[i * 4] / 255 - 0.5) / 0.5;
+    input[plane + i] = (small[i * 4 + 1] / 255 - 0.5) / 0.5;
+    input[2 * plane + i] = (small[i * 4 + 2] / 255 - 0.5) / 0.5;
+  }
+  return input;
+}
+function sam3TextEncodeInput(rgba, srcW, srcH) {
+  const S = 1008;
+  const small = resizeRGBA(rgba, srcW, srcH, S, S);
+  const out = new Uint8Array(3 * S * S);
+  for (let i = 0; i < S * S; i++) {
+    out[i] = small[i * 4];
+    out[S * S + i] = small[i * 4 + 1];
+    out[2 * S * S + i] = small[i * 4 + 2];
+  }
+  return out;
+}
+// Session creation with external data (Autognosi SAM3 graphs are .onnx
+// stubs + a model.onnx.data file). ORT Web 1.27.0 supports the
+// `externalData` session option (verified in the dist bundle: the wasm
+// backend fetches string entries by URL, and {data, path} entries are
+// mounted under the given path). Try the URL form first (lets ORT stream
+// the file), then the fetched-bytes form with the exact referenced path
+// ('model.onnx.data') — the live bench records which one worked.
+async function createSessionExternal(bytes, label, dataUrl) {
+  const tryOnce = async (ep, externalData) => {
+    const s = await ort.InferenceSession.create(bytes, { executionProviders: [ep], externalData });
+    state.providerUsed = ep;
+    return { session: s, provider: ep };
+  };
+  const eps = providers();
+  const attempts = [];
+  if (dataUrl) attempts.push({ name: 'externalData URL', data: [dataUrl] });
+  attempts.push({ name: 'externalData bytes', data: null }); // filled below
+  let lastErr = null;
+  for (const att of attempts) {
+    let ext = att.data;
+    if (!ext) {
+      const dataBytes = await loadModelBytes(dataUrl, label + ' data');
+      ext = [{ data: dataBytes, path: 'model.onnx.data' }];
+    }
+    for (const ep of eps) {
+      try {
+        const r = await tryOnce(ep, ext);
+        log(label + ': external data loaded via ' + att.name + ' on ' + ep + '.');
+        return r;
+      } catch (e) {
+        lastErr = e;
+        log(label + ': ' + att.name + ' on ' + ep + ' failed (' + describeError(e).split('\n')[0] + ').');
+      }
+    }
+  }
+  throw new Error(label + ' external-data load failed on every attempt: ' + describeError(lastErr).split('\n')[0]);
+}
+async function loadSam3Box(model) {
+  ensureOrt();
+  const heapBefore = heapMB();
+  const t0 = performance.now();
+  const encFile = model.files.find(f => f.role === 'tracker-encoder');
+  const decFile = model.files.find(f => f.role === 'prompt-decoder');
+  const encBytes = await loadModelFile(encFile, model.id + ' tracker-encoder');
+  const decBytes = await loadModelFile(decFile, model.id + ' prompt-decoder');
+  const enc = await createSessionExternal(encBytes, model.id + ' tracker-encoder', encFile.dataUrl);
+  const dec = await createSessionExternal(decBytes, model.id + ' prompt-decoder', decFile.dataUrl);
+  const encInfo = inspectSession(enc.session, model.id + ' tracker-encoder');
+  const decInfo = inspectSession(dec.session, model.id + ' prompt-decoder');
+  state.ioLog[model.id] = { inputs: { encoder: encInfo.inputs, decoder: decInfo.inputs }, outputs: { encoder: encInfo.outputs, decoder: decInfo.outputs }, provider: enc.provider + '/' + dec.provider };
+  return {
+    encoder: enc.session, decoder: dec.session, encInfo, decInfo,
+    loadMs: Math.round(performance.now() - t0), heapBefore, provider: enc.provider,
+  };
+}
+// One SAM3 box-prompted model on one image. Same shape as
+// runEncoderDecoder: {rawMask, encodeMs, decodeMsPerBox, notes}.
+async function runSam3Box(model, img, boxes, sessions) {
+  const t0 = performance.now();
+  const input = sam3EncodeInput(img.rgba, img.w, img.h);
+  const out = await sessions.encoder.run({ [sessions.encInfo.inputs[0]]: new ort.Tensor('float32', input, [1, 3, 1008, 1008]) });
+  const embFeeds = {};
+  for (const n of sessions.encInfo.outputs) embFeeds[n] = out[n];
+  const encodeMs = Math.round(performance.now() - t0);
+  log(model.id + ' encode: ' + encodeMs + ' ms (SAM3 stretch 1008, (x-0.5)/0.5), embedding dims ' + Object.values(embFeeds).map(t => '[' + t.dims.join(',') + ']').join(' '));
+  const rawMask = new Uint8Array(img.w * img.h);
+  let decodeTotal = 0, notes = [];
+  const sx = 1008 / img.w, sy = 1008 / img.h;
+  for (const box of boxes) {
+    const dt0 = performance.now();
+    const feeds = Object.assign({}, embFeeds, {
+      input_points: new ort.Tensor('float32', [box.x * sx, box.y * sy, (box.x + box.w) * sx, (box.y + box.h) * sy], [1, 1, 2, 2]),
+      input_labels: new ort.Tensor('int64', new BigInt64Array([2n, 3n]), [1, 1, 2]),
+    });
+    const dout = await sessions.decoder.run(feeds);
+    const masks = dout.pred_masks; // [1,1,4,288,288] float32 logits
+    const ious = dout.iou_scores.data; // [4]
+    const present = dout.object_score_logits ? dout.object_score_logits.data[0] : null;
+    // Autognosi pick: best of tokens 1-3 by IoU, unless token 0 is
+    // stable (inner/outer >= 0.98 at +/-0.05) — then token 0.
+    let best = 1;
+    for (let i = 2; i < 4; i++) if (ious[i] > ious[best]) best = i;
+    const plane = 288 * 288;
+    const d0 = masks.data.subarray(0, plane);
+    let inner = 0, outer = 0;
+    for (let i = 0; i < plane; i++) { if (d0[i] > 0.05) inner++; if (d0[i] > -0.05) outer++; }
+    if (outer === 0 || inner / outer >= 0.98) best = 0;
+    const logits = masks.data.subarray(best * plane, (best + 1) * plane);
+    const mask = logitsToMask(logits, 288, 288, img, 'stretch', 1008);
+    decodeTotal += performance.now() - dt0;
+    notes.push('token ' + best + ' iou=' + (+ious[best]).toFixed(2) + (present != null ? ', present=' + (+present).toFixed(1) : ''));
+    for (let i = 0; i < rawMask.length; i++) if (mask[i]) rawMask[i] = 1;
+  }
+  return {
+    rawMask, encodeMs,
+    decodeMsPerBox: boxes.length ? +(decodeTotal / boxes.length).toFixed(1) : 0,
+    notes: notes.join(' | '),
+  };
+}
+async function loadSam3Text(model) {
+  ensureOrt();
+  const heapBefore = heapMB();
+  const t0 = performance.now();
+  const visFile = model.files.find(f => f.role === 'vision');
+  const txtFile = model.files.find(f => f.role === 'text');
+  const detFile = model.files.find(f => f.role === 'detector');
+  const visBytes = await loadModelFile(visFile, model.id + ' vision');
+  const txtBytes = await loadModelFile(txtFile, model.id + ' text');
+  const detBytes = await loadModelFile(detFile, model.id + ' detector');
+  const vis = await createSession(visBytes, model.id + ' vision');
+  const txt = await createSession(txtBytes, model.id + ' text');
+  const det = await createSession(detBytes, model.id + ' detector');
+  const visInfo = inspectSession(vis.session, model.id + ' vision');
+  const txtInfo = inspectSession(txt.session, model.id + ' text');
+  const detInfo = inspectSession(det.session, model.id + ' detector');
+  state.ioLog[model.id] = { inputs: { vision: visInfo.inputs, text: txtInfo.inputs, detector: detInfo.inputs }, outputs: { vision: visInfo.outputs, text: txtInfo.outputs, detector: detInfo.outputs }, provider: vis.provider + '/' + txt.provider + '/' + det.provider };
+  return {
+    vision: vis.session, text: txt.session, detector: det.session,
+    visInfo, txtInfo, detInfo, textFeeds: null,
+    loadMs: Math.round(performance.now() - t0), heapBefore, provider: vis.provider,
+  };
+}
+// One SAM3 text-prompted model on one image. No YOLO box is used: the
+// detector finds every instance of the prompt concept itself. Returns
+// the same shape as runEncoderDecoder.
+async function runSam3Text(model, img, sessions) {
+  // Text features depend only on the prompt — encode once per model.
+  if (!sessions.textFeeds) {
+    const tokens = new ort.Tensor('int32', new Int32Array(model.promptTokens), [1, 32]);
+    const tout = await sessions.text.run({ [sessions.txtInfo.inputs[0]]: tokens });
+    sessions.textFeeds = { language_mask: tout.text_attention_mask, language_features: tout.text_memory };
+    log(model.id + ' text encode: prompt "' + model.prompt + '" -> text_memory ' + tout.text_memory.dims.join('x'));
+  }
+  const t0 = performance.now();
+  const u8 = sam3TextEncodeInput(img.rgba, img.w, img.h);
+  const vout = await sessions.vision.run({ [sessions.visInfo.inputs[0]]: new ort.Tensor('uint8', u8, [3, 1008, 1008]) });
+  const encodeMs = Math.round(performance.now() - t0);
+  log(model.id + ' vision encode: ' + encodeMs + ' ms (stretch 1008 uint8), outputs ' + Object.keys(vout).join(', '));
+  const dt0 = performance.now();
+  const feeds = {
+    original_height: new ort.Tensor('int32', [img.h], []),
+    original_width: new ort.Tensor('int32', [img.w], []),
+    vision_pos_enc_2: vout.vision_pos_enc_2,
+    backbone_fpn_0: vout.backbone_fpn_0,
+    backbone_fpn_1: vout.backbone_fpn_1,
+    backbone_fpn_2: vout.backbone_fpn_2,
+    language_mask: sessions.textFeeds.language_mask,
+    language_features: sessions.textFeeds.language_features,
+    box_coords: new ort.Tensor('float32', new Float32Array(4), [1, 1, 4]),
+    box_labels: new ort.Tensor('int32', new Int32Array([1]), [1, 1]),
+    box_masks: new ort.Tensor('bool', new Uint8Array([1]), [1, 1]),
+  };
+  const dout = await sessions.detector.run(feeds);
+  const detectMs = Math.round(performance.now() - dt0);
+  const scores = dout.scores.data, boxes = dout.boxes.data, masks = dout.masks; // masks [N,1,H,W] bool, already full-res
+  const N = scores.length;
+  const order = Array.from({ length: N }, (_, i) => i).sort((a, b) => scores[b] - scores[a]);
+  const thr = model.detectionThreshold != null ? model.detectionThreshold : 0.5;
+  const keptAll = order.filter(i => scores[i] > thr);
+  const kept = keptAll.slice(0, 10); // memory guard: a broad prompt can return 200 full-res masks
+  const rawMask = new Uint8Array(img.w * img.h);
+  const plane = img.w * img.h;
+  for (const i of kept) {
+    const src = masks.data.subarray(i * plane, (i + 1) * plane);
+    for (let p = 0; p < plane; p++) if (src[p]) rawMask[p] = 1;
+  }
+  const top = order.slice(0, 3).map(i => (+scores[i]).toFixed(2) + ' @[' + Math.round(boxes[i * 4]) + ',' + Math.round(boxes[i * 4 + 1]) + ' ' + Math.round(boxes[i * 4 + 2] - boxes[i * 4]) + 'x' + Math.round(boxes[i * 4 + 3] - boxes[i * 4 + 1]) + ']').join(', ');
+  let notes = N + ' detections, ' + keptAll.length + ' > ' + thr + (keptAll.length > kept.length ? ' (kept top ' + kept.length + ')' : '') + (top ? '; top: ' + top : '');
+  log(model.id + ' / ' + img.name + ': detect ' + detectMs + ' ms — ' + notes);
+  return { rawMask, encodeMs, decodeMsPerBox: detectMs, notes };
 }
 
 // ---------------------------------------------------------------- yolo-seg candidates (FastSAM-s, YOLO11n-seg)
@@ -1967,6 +2268,12 @@ async function runBench() {
         } else if (model.kind === 'encoder-decoder') {
           sessions = await loadEncoderDecoder(model);
           loadMs = sessions.loadMs; provider = sessions.provider;
+        } else if (model.kind === 'sam3-box') {
+          sessions = await loadSam3Box(model);
+          loadMs = sessions.loadMs; provider = sessions.provider;
+        } else if (model.kind === 'sam3-text') {
+          sessions = await loadSam3Text(model);
+          loadMs = sessions.loadMs; provider = sessions.provider;
         } else {
           sessions = await loadYoloSeg(model);
           loadMs = sessions.loadMs; provider = sessions.provider;
@@ -1994,6 +2301,12 @@ async function runBench() {
           if (model.kind === 'encoder-decoder') {
             const r = isCustom ? await runCustom(model, img, boxes)
                                : await runEncoderDecoder(model, img, boxes, sessions);
+            raw = { rawMask: r.rawMask }; encodeMs = r.encodeMs; decodeMsPerBox = r.decodeMsPerBox; notes = r.notes;
+          } else if (model.kind === 'sam3-box') {
+            const r = await runSam3Box(model, img, boxes, sessions);
+            raw = { rawMask: r.rawMask }; encodeMs = r.encodeMs; decodeMsPerBox = r.decodeMsPerBox; notes = r.notes;
+          } else if (model.kind === 'sam3-text') {
+            const r = await runSam3Text(model, img, sessions);
             raw = { rawMask: r.rawMask }; encodeMs = r.encodeMs; decodeMsPerBox = r.decodeMsPerBox; notes = r.notes;
           } else if (model.kind === 'yolo-seg') {
             const fs = isCustom ? await runCustom(model, img, boxes) : await runYoloSeg(model, img, sessions.session, sessions.resolvedInputName);

@@ -625,3 +625,91 @@ comic-2x, sample-4096 as files), run YOLO detect once per image,
 confirm the comic-2x watermark box is Box 2 @0.79, run the paint bench
 with all 5 painters checked, WebGPU, then Copy Results + Export JSON.
 Not yet run — pending after the arena fixes are pushed.
+
+## Phase 5 (2026-12-02) — SAM3, text prompts vs box prompt
+
+SAM3 (Meta, released 2026-11-20, ~860M params) is the first bench model
+that can find a watermark WITHOUT a YOLO box: its text workflow detects
++ segments every instance of a text concept. The bench asks whether the
+no-box approach beats the box-prompted incumbents (XL0, FastSAM-s).
+
+Registry ranks 29–33 (all bench-only — SAM License, NOT open-source;
+do not ship SAM3 as the default masker without a licence check):
+- **29 SAM3 box-prompt (int8, Autognosi, ~493 MB)** — tracker vision
+  encoder (483 MB) + prompt decoder (10 MB). The control: same model,
+  YOLO box as prompt, directly comparable to XL0/FastSAM. Both graphs
+  are external-data models (.onnx stub + model.onnx.data); the harness
+  loads them via the ORT Web 1.27.0 `externalData` session option
+  (verified in the dist bundle; tries the URL form first, then
+  fetched-bytes with path 'model.onnx.data'). If the live bench fails
+  on external data, re-host inlined single-file versions on HF.
+- **30 SAM3 text 'watermark' (int8, rusen, ~889 MB)** — vision (466 MB)
+  + text (387 MB) + detector (35 MB), all single-file. No box.
+- **31 SAM3 text 'logo' (int8, rusen, ~889 MB)** — same files.
+- **32 SAM3 text 'text' (int8, rusen, ~889 MB)** — same files. Broad
+  prompt: expect it to also grab the must-not title/caption (high
+  leakage). Control for "does the concept need to be watermark-specific".
+- **33 SAM3 text 'watermark text' (int8, rusen, ~889 MB)** — same
+  files. Two-word phrase: tests whether a more specific phrase beats
+  the single word.
+
+Verified locally on CPU (onnxruntime 1.32.0) BEFORE the arena code was
+written — graph I/O, tokens, and both pipelines:
+- Rusen decoder I/O (live): inputs original_height/width int32 scalars,
+  vision_pos_enc_2, backbone_fpn_0/1/2, language_mask [1,32] bool,
+  language_features [32,1,256], box_coords [1,1,4] float32 zeros,
+  box_labels [1,1] int32 ones, box_masks [1,1] bool ones; outputs
+  boxes [N,4], scores [N], masks [N,1,H,W] bool at ORIGINAL resolution
+  (already thresholded). The README's types are wrong in two places
+  (it says int64 for tokens and original_height/width; the graphs say
+  int32) — the harness trusts the live graphs.
+- Rusen vision encoder: input image uint8 [3,1008,1008] (NO batch dim);
+  outputs vision_pos_enc_0/1/2 + backbone_fpn_0/1/2. Rusen language
+  encoder: tokens int32 [1,32] -> text_attention_mask [1,32] bool,
+  text_memory [32,1,256], text_embeds [32,1,1024].
+- Autognosi tracker encoder: pixel_values [1,3,1008,1008] float32 ->
+  image_embeddings_0 [1,32,288,288], _1 [1,64,144,144], _2 [1,256,72,72].
+  Prompt decoder: embeddings + input_points [1,1,N,2] float32 +
+  input_labels [1,1,N] int64 -> pred_masks [1,1,4,288,288], iou_scores
+  [1,1,4], object_score_logits [1,1,1]. Box = two corner points,
+  labels [2,3]. Pick rule (Autognosi): best of tokens 1-3 by IoU,
+  unless token 0 is stable (inner/outer >= 0.98 at +/-0.05).
+- CLIP BPE tokens (verified two ways: HF tokenizers on the Autognosi
+  tokenizer.json, and rusen's clip_tokenizer.json encoder map):
+  'watermark' = [49406, 2505, 2110, 49407], 'logo' = [49406, 5750,
+  49407], 'text' = [49406, 4160, 49407], 'watermark text' = [49406,
+  2505, 2110, 4160, 49407]; all 0-padded to length 32, int32.
+- Preprocessing (both workflows): STRETCH to 1008x1008, bilinear.
+  Box workflow normalises (x/255 - 0.5)/0.5; text workflow takes uint8
+  straight in. Detector score threshold 0.5 (Autognosi default).
+
+Local smoke-test results (CPU, 2026-12-02):
+- Text 'watermark' on the comic (894x1280): 2 detections — the
+  "@ba.annan" handle (0.709, mask 4426 px) AND the red "Ba.annan"
+  artist signature at the bottom edge (0.673, mask 4269 px). It did NOT
+  touch the "coins on blood?" must-not bubble. The signature is outside
+  both GT regions, so it counts as neither coverage nor leakage in the
+  bench — but masking an artist's signature would be wrong in the real
+  tool, so note it.
+- Text 'watermark' on the 4096 sample: 0 detections. The big diagonal
+  semi-transparent text does not read as a "watermark" concept to the
+  model at 1008px. The bench will score this as 0% coverage on sample
+  images unless another prompt fires.
+- Box workflow on the comic with the YOLO watermark box (601,919,
+  274x53): picked token 0 (stable, inner 452 / outer 457), IoUs
+  [0.805, 0.775, 0.441, 0.821], object score 21.5, mask 6314 px
+  covering the handle cleanly, no signature, no bubbles. (One script
+  bug caught locally first: input_points must be rank 4 [1,1,2,2] —
+  the same "Got: 3 Expected: 4" SlimSAM-77 hit in Phase 4.)
+- Memory hazard: the text detector returns up to 200 FULL-RES bool
+  masks ([N,1,H,W]). A broad prompt on the 4096 image could return
+  200 x 12.6 MB = 2.5 GB of mask data. The harness caps the union at
+  the top 10 detections by score and logs the returned/kept counts.
+  A 3-prompt CPU run on the comic OOM-killed the 6 GB VM once (the
+  'text' prompt returning many detections); the bench runs on Kaleb's
+  GPU browser, not the VM.
+
+Run brief: load the 4 test images, run YOLO detect once per image,
+run the bench with ONLY the 5 SAM3 rows checked (ranks 29-33),
+opacity Both, WebGPU, then Copy Results + Export JSON. Not yet run —
+pending the push below, on Kaleb's Chrome.
