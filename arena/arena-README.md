@@ -713,3 +713,52 @@ Run brief: load the 4 test images, run YOLO detect once per image,
 run the bench with ONLY the 5 SAM3 rows checked (ranks 29-33),
 opacity Both, WebGPU, then Copy Results + Export JSON. Not yet run —
 pending the push below, on Kaleb's Chrome.
+
+## Phase 5 bench run (2026-12-02, Kaleb's Chrome, WebGPU) — SAM3, DONE
+
+Ran 17:06–18:24 CST (~78 min), 40 rows, no errors, no load failures.
+Results: `results-2026-12-02-phase5.json` (in this folder). Environment:
+Chrome 158 on Windows, WebGPU, ORT 1.27.0. YOLO26 detect: sample 1 box
+@0.90, comic 1 box @0.67, comic-2x 3 boxes, sample-4096 6 boxes. Box
+picks: comic-2x watermark Box 2 @0.79, must-not Box 1 @0.83.
+
+Ranking (leakage <=5% group first, then coverage desc):
+1. **SAM3 text 'watermark' — 13.3% / 0% leak**, mean mask 8,107 px,
+   heap 1,173 MB. The ONLY text prompt that fires at all.
+2. SAM3 text 'logo' — 0% / 0%, 0 detections everywhere.
+3. SAM3 text 'text' — 0% / 0%, 0 detections everywhere.
+4. SAM3 text 'watermark text' — 0% / 0%, 0 detections everywhere.
+5. **SAM3 box-prompt — 41.4% / 11.2% leak**, mean mask 122,747 px,
+   heap 575 MB. Highest coverage of the five, ranks last because its
+   mean leakage exceeds 5%.
+
+Per-model detail:
+- **Box-prompt (493 MB, load 59 s):** external-data load WORKED on
+  first try (the open risk is closed). Sample 73.7%/0.3%; comic 58%
+  cov with opacity OFF but 0.3% with it ON (30 px mask — the opacity
+  test nearly erases it); comic-2x 76.9% cov OFF / 0.3% ON with
+  49.9%/38.2% leakage into the must-not bubble; sample-4096 24%/0%.
+  Mean encode ~181 s/image.
+- **Text 'watermark' (889 MB, load 46 s first, ~9 s cached after):**
+  sample 0% (0 detections), sample-4096 0% (0 detections); comic
+  41.5% cov OFF / 0% ON; comic-2x 64.9% cov OFF / 0% ON. Both comic
+  rows return the same 2 detections (handle + red signature). With
+  opacity ON the note reads "opacity dropped 1" and the surviving
+  mask (~4,267 px on comic) scores 0% coverage — the opacity test
+  drops the handle and keeps the signature. Mean encode ~206 s/image,
+  decode ~15 s/image, heap ~1,173 MB.
+- **'logo' / 'text' / 'watermark text':** 0 detections on all 4
+  images, both opacity modes. More specific wording does not help;
+  only the single word 'watermark' fires.
+
+Verdict vs the incumbents (Phase 3): XL0 is 63.7%/4.3%, FastSAM-s
+34.3%/2.5%. SAM3 box-prompt (41.4%/11.2%) beats FastSAM on coverage
+but loses on leakage and loses to XL0 on both. SAM3 text 'watermark'
+(13.3%/0%) is far below XL0 on coverage, with zero leakage. SAM3
+does NOT win the bench, and at ~3.5 min/image encode it is also the
+slowest model benched. Text-only is not better than YOLO+box on this
+set: on the real comic it scores 41.5%/64.9% (opacity off) vs the
+box model's 58%/76.9%, and 0% on both samples vs 73.7%/24%. The
+narrow-validation caveat stands: the two comic images are the same
+image at two scales, and the samples are synthetic — a wider set of
+real watermarked images is still the missing test.

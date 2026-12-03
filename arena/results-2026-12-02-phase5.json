@@ -1,0 +1,3090 @@
+{
+  "arena": "watermark-remover-masking-v1",
+  "generatedAt": "2026-12-03T00:26:34.826Z",
+  "note": "Bench results only — no bench has run until this page was executed in a real browser. See arena-README.md for the run brief and ground-truth limits.",
+  "environment": {
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+    "provider": "webgpu",
+    "heapAvailable": true,
+    "ort": "onnxruntime-web 1.27.0 (jsdelivr pin, same as main tool)"
+  },
+  "registry": {
+    "arena": "watermark-remover-masking-v1",
+    "models": [
+      {
+        "id": "mobilesam",
+        "rank": 1,
+        "kind": "encoder-decoder",
+        "label": "MobileSAM",
+        "license": "Apache-2.0 (weights) / MIT (Acly ONNX export)",
+        "size_mb_total": 44.7,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "44.7 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/t9749/mobilesam-onnx/resolve/main/mobile_sam_image_encoder.onnx",
+            "size_mb": 28.2,
+            "sha256": "580f5fb648ea1062c0aabc26217aed56921985f03f0cbbd852bba81d760cc749"
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/t9749/mobilesam-onnx/resolve/main/sam_mask_decoder_single.onnx",
+            "size_mb": 16.5,
+            "sha256": "93915fc7c993ab9d59ab8c9ccd3bce37f7509c81ab4150a74abd4d2abbd8570d"
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "in-graph (ImageNet mean/std), input RGB 0..255 as [H,W,3]",
+          "pad": "in-graph to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points, labels [2,3], coords in 1024 frame"
+        },
+        "decoder_inputs": [
+          "image_embeddings",
+          "point_coords",
+          "point_labels",
+          "mask_input",
+          "has_mask_input",
+          "orig_im_size"
+        ],
+        "decoder_outputs": [
+          "masks",
+          "iou_predictions",
+          "low_res_masks"
+        ],
+        "mask_from_output": "threshold masks logits at 0, resize/crop to original image if needed"
+      },
+      {
+        "id": "efficientsam-ti",
+        "rank": 2,
+        "kind": "encoder-decoder",
+        "label": "EfficientSAM-Ti",
+        "license": "Apache-2.0",
+        "size_mb_total": 41.4,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "41.4 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/yunyangx/EfficientSAM/resolve/main/efficientsam_ti_encoder.onnx",
+            "size_mb": 24.8
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/yunyangx/EfficientSAM/resolve/main/efficientsam_ti_decoder.onnx",
+            "size_mb": 16.6
+          }
+        ],
+        "preprocess": {
+          "resize": "STRETCH to 1024x1024 (aspect NOT preserved, per reference impl)",
+          "normalize": "SAM/ImageNet normalize, values float32",
+          "pad": "none"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points labels [2,3], coords scaled into 1024 space"
+        },
+        "decoder_inputs_expected": {
+          "point_coords": "[1,1,2,2] float32",
+          "point_labels": "[1,1,2] float32"
+        },
+        "decoder_inputs_unverified": true,
+        "decoder_outputs_unverified": true,
+        "mask_from_output": "threshold logits at 0, stretch back to original aspect"
+      },
+      {
+        "id": "yolo11n-seg",
+        "rank": 3,
+        "kind": "yolo-seg",
+        "label": "YOLO11n-seg",
+        "license": "AGPL-3.0 (Ultralytics)",
+        "size_mb_total": 11.8,
+        "input_size": [
+          640,
+          640
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "11.8 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/EdgeFirst/yolo11-seg/resolve/main/onnx/yolo11n-seg-fp32.onnx",
+            "size_mb": 11.8,
+            "note": "EdgeFirst path verified to exist 2026-11-29 (HTTP 200, 11,777,164 B). Fallback (not needed): export from https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11n-seg.pt (6.18 MB) with YOLO(\"yolo11n-seg.pt\").export(format=\"onnx\", opset=17, dynamic=False, simplify=True)"
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 640x640, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, centred"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks"
+        },
+        "output": {
+          "output0": "[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients",
+          "output1": "[1,32,160,160] — mask prototypes"
+        },
+        "mask_from_output": "NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image"
+      },
+      {
+        "id": "fastsam-s",
+        "rank": 4,
+        "kind": "yolo-seg",
+        "baseline": true,
+        "label": "FastSAM-s (incumbent baseline)",
+        "license": "Apache-2.0 (model) / AGPL-3.0 Ultralytics export provenance",
+        "size_mb_total": 47.6,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "47.6 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/anakhiu/fastsam-onnx/resolve/main/fastsam_s.onnx",
+            "size_mb": 47.6,
+            "sha256": "8663b25472f06d36fc90f9b6262318292b760403c69c240360da5d1a3509f1ea"
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 1024x1024, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, top-left"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; assemble instances whose boxes overlap the YOLO26 watermark box (current in-app behaviour)"
+        },
+        "output": {
+          "output0": "[1,37,21504] — 4 box xywh + 1 score (sigmoid applied) + 32 mask coefficients",
+          "output1": "[1,32,256,256] — mask prototypes"
+        },
+        "mask_from_output": "mask = sigmoid(coeffs . protos), crop to box, threshold 0.5; then current opacity test (block-max sampling, 75th percentile < 0.75)"
+      },
+      {
+        "id": "edgesam-3x",
+        "rank": 5,
+        "kind": "encoder-decoder",
+        "bench_only": true,
+        "bench_only_reason": "NTU S-Lab 1.0 non-commercial licence — quality reference only, do not ship",
+        "label": "EdgeSAM-3x — BENCH-ONLY (NTU S-Lab 1.0 non-commercial, do not ship)",
+        "license": "NTU S-Lab License 1.0 (NON-COMMERCIAL)",
+        "size_mb_total": 38,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "38.0 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/chongzhou/EdgeSAM/resolve/main/edge_sam_3x_encoder.onnx",
+            "size_mb": 22.1
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/chongzhou/EdgeSAM/resolve/main/edge_sam_3x_decoder.onnx",
+            "size_mb": 15.9
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect (verify against repo at bench time)",
+          "normalize": "SAM/ImageNet normalize",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "boxes [1,4] float32 in 1024 space"
+        },
+        "decoder_inputs": [
+          "image_embeddings",
+          "boxes"
+        ],
+        "decoder_outputs": [
+          "low_res_masks",
+          "iou_predictions"
+        ],
+        "mask_from_output": "threshold low_res_masks logits at 0, upsample to original image size"
+      },
+      {
+        "id": "efficientvit-sam-l0",
+        "rank": 6,
+        "kind": "encoder-decoder",
+        "label": "EfficientViT-SAM-L0",
+        "license": "Apache-2.0",
+        "size_mb_total": 139.6,
+        "input_size": [
+          512,
+          512
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "139.6 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l0_encoder.onnx",
+            "size_mb": 123.1
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l0_decoder.onnx",
+            "size_mb": 16.5
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 512, keep aspect",
+          "normalize": "SAM/ImageNet normalize",
+          "pad": "to 512x512"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points, labels [2,3], coords in 512 frame (verify against graph at bench time)"
+        },
+        "decoder_inputs_unverified": true,
+        "decoder_outputs_unverified": true,
+        "mask_from_output": "threshold mask logits at 0, upsample to original image size",
+        "accuracy": {
+          "coco_gt_box_miou": 78.5,
+          "note": "GT-box mIoU beats SAM ViT-H (77.4); survey arXiv:2410.04960 Tables 6-7"
+        }
+      },
+      {
+        "id": "fastsam-x",
+        "rank": 7,
+        "kind": "yolo-seg",
+        "label": "FastSAM-x",
+        "license": "Apache-2.0 (model) / AGPL-3.0 Ultralytics export provenance",
+        "size_mb_total": 289,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "gray-zone",
+        "mobile_note": "289.0 MB weights; plain CNN so runtime memory should track weights, but unproven on mobile.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/SpatialHub/fastsam-onnx/resolve/main/FastSAM-x.onnx",
+            "size_mb": 289,
+            "note": "Single-file export, weights inline. Do NOT use haotruong-hitlab/fastsam-x-onnx — external-data stub (.onnx 137,837 B + fastsam_x.data 288,894,080 B), not loadable via single-URL fetch."
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 1024x1024, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, top-left"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; assemble instances whose boxes overlap the YOLO26 watermark box (same as FastSAM-s)"
+        },
+        "output": {
+          "output0": "[1,37,21504] float32 — per anchor: 4 box xywh + 1 score + 32 mask coefficients (EXPECTED, same as FastSAM-s; verify at bench time)",
+          "output1": "[1,32,256,256] float32 — mask prototypes"
+        },
+        "mask_from_output": "mask = sigmoid(coeffs . protos), crop to box, threshold 0.5; then current opacity test (block-max sampling, 75th percentile < 0.75)",
+        "accuracy": {
+          "coco_instance_seg_ap": 37.9,
+          "note": "FastSAM paper; SAM-H 46.5 for reference"
+        }
+      },
+      {
+        "id": "efficientsam-s",
+        "rank": 8,
+        "kind": "encoder-decoder",
+        "label": "EfficientSAM-S",
+        "license": "Apache-2.0",
+        "size_mb_total": 106.1,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "106.1 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/yunyangx/EfficientSAM/resolve/main/efficientsam_s_encoder.onnx",
+            "size_mb": 89.6
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/yunyangx/EfficientSAM/resolve/main/efficientsam_s_decoder.onnx",
+            "size_mb": 16.6
+          }
+        ],
+        "preprocess": {
+          "resize": "STRETCH to 1024x1024 (aspect NOT preserved, per reference impl)",
+          "normalize": "SAM/ImageNet normalize, values float32",
+          "pad": "none"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points labels [2,3], coords scaled into 1024 space"
+        },
+        "decoder_inputs_expected": {
+          "image_embeddings": "[1,256,64,64] float32",
+          "batched_point_coords": "float32 (per Ti live graph)",
+          "batched_point_labels": "float32 (per Ti live graph)",
+          "orig_im_size": "[2] float32"
+        },
+        "decoder_inputs_unverified": true,
+        "decoder_outputs_unverified": true,
+        "failure_flag": "EfficientSAM-Ti decoder failed on EVERY prompt encoding in the Nov 29 bench (live graph I/O verified: batched_images/image_embeddings, decoder batched_point_coords/labels — still fails). S shares the decoder architecture with Ti (same param count, same 16,565,728-byte size; different LFS oid, so NOT byte-identical). Bench early to settle whether the whole EfficientSAM family is dead in ORT Web.",
+        "mask_from_output": "threshold logits at 0, stretch back to original aspect",
+        "accuracy": {
+          "coco_gt_box_miou": 76.1,
+          "note": "Ti 74.7 for comparison"
+        }
+      },
+      {
+        "id": "repvit-sam",
+        "rank": 9,
+        "kind": "encoder-decoder",
+        "label": "RepViT-SAM",
+        "license": "Apache-2.0 (paper/code/weights; ONNX export is community, no licence file on the export repo)",
+        "size_mb_total": 109.3,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "109.3 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/sbchoi/repvit-sam/resolve/main/repvit_sam_image_encoder.onnx",
+            "size_mb": 92.8
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/sbchoi/repvit-sam/resolve/main/repvit_sam_image_decoder.onnx",
+            "size_mb": 16.5
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "SAM/ImageNet normalize",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points, labels [2,3], coords in 1024 frame (verify against graph at bench time)"
+        },
+        "decoder_inputs_unverified": true,
+        "decoder_outputs_unverified": true,
+        "mask_from_output": "threshold mask logits at 0, upsample to original image size",
+        "accuracy": {
+          "coco_gt_box_miou": 75.1,
+          "note": "Survey arXiv:2410.04960 Tables 6-7; paper reports ~10x faster encoder than MobileSAM on mobile"
+        }
+      },
+      {
+        "id": "efficientvit-sam-xl1",
+        "rank": 10,
+        "kind": "encoder-decoder",
+        "label": "EfficientViT-SAM-XL1 (accuracy ceiling)",
+        "license": "Apache-2.0",
+        "size_mb_total": 814,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "mobile-out",
+        "mobile_note": "814.0 MB weights. Desktop bench only.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/xl1_encoder.onnx",
+            "size_mb": 797.5
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/xl1_decoder.onnx",
+            "size_mb": 16.5
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "SAM/ImageNet normalize",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points, labels [2,3], coords in 1024 frame (verify against graph at bench time)"
+        },
+        "decoder_inputs_unverified": true,
+        "decoder_outputs_unverified": true,
+        "mask_from_output": "threshold mask logits at 0, upsample to original image size",
+        "accuracy": {
+          "coco_gt_box_miou": 79.9,
+          "note": "Highest published GT-box mIoU in the arena; beats SAM ViT-H (77.4 / 46.5)"
+        }
+      },
+      {
+        "id": "efficientvit-sam-xl0",
+        "rank": 11,
+        "kind": "encoder-decoder",
+        "label": "EfficientViT-SAM-XL0",
+        "license": "Apache-2.0",
+        "size_mb_total": 468.2,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "mobile-out",
+        "mobile_note": "468.2 MB weights. Desktop bench only.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/xl0_encoder.onnx",
+            "size_mb": 451.8
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/xl0_decoder.onnx",
+            "size_mb": 16.5
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "SAM/ImageNet normalize",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points, labels [2,3], coords in 1024 frame (verify against graph at bench time)"
+        },
+        "decoder_inputs_unverified": true,
+        "decoder_outputs_unverified": true,
+        "mask_from_output": "threshold mask logits at 0, upsample to original image size",
+        "accuracy": {
+          "coco_map_vitdet_boxes": 47.5,
+          "note": "GT-box mIoU not reported separately for XL0; expect between L0 (78.5) and XL1 (79.9)"
+        }
+      },
+      {
+        "id": "efficientvit-sam-l2",
+        "rank": 12,
+        "kind": "encoder-decoder",
+        "label": "EfficientViT-SAM-L2",
+        "license": "Apache-2.0",
+        "size_mb_total": 245.9,
+        "input_size": [
+          512,
+          512
+        ],
+        "mobile_compat": "gray-zone",
+        "mobile_note": "245.9 MB weights; unproven on mobile, not safe.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l2_encoder.onnx",
+            "size_mb": 229.4
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l2_decoder.onnx",
+            "size_mb": 16.5
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 512, keep aspect",
+          "normalize": "SAM/ImageNet normalize",
+          "pad": "to 512x512"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points, labels [2,3], coords in 512 frame (verify against graph at bench time)"
+        },
+        "decoder_inputs_unverified": true,
+        "decoder_outputs_unverified": true,
+        "mask_from_output": "threshold mask logits at 0, upsample to original image size",
+        "accuracy": {
+          "coco_map_vitdet_boxes": 46.6,
+          "note": "Bench only if L0 looks good"
+        }
+      },
+      {
+        "id": "efficientvit-sam-l1",
+        "rank": 13,
+        "kind": "encoder-decoder",
+        "label": "EfficientViT-SAM-L1",
+        "license": "Apache-2.0",
+        "size_mb_total": 191.1,
+        "input_size": [
+          512,
+          512
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "191.1 MB weights, just under the ~200 MB line.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l1_encoder.onnx",
+            "size_mb": 174.6
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/onnx/l1_decoder.onnx",
+            "size_mb": 16.5
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 512, keep aspect",
+          "normalize": "SAM/ImageNet normalize",
+          "pad": "to 512x512"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points, labels [2,3], coords in 512 frame (verify against graph at bench time)"
+        },
+        "decoder_inputs_unverified": true,
+        "decoder_outputs_unverified": true,
+        "mask_from_output": "threshold mask logits at 0, upsample to original image size",
+        "accuracy": {
+          "coco_map_vitdet_boxes": 46.2,
+          "note": "Bench only if L0 looks good"
+        }
+      },
+      {
+        "id": "yolo11m-seg",
+        "rank": 14,
+        "kind": "yolo-seg",
+        "label": "YOLO11m-seg",
+        "license": "AGPL-3.0 (Ultralytics)",
+        "size_mb_total": 89.9,
+        "input_size": [
+          640,
+          640
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "89.9 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/EdgeFirst/yolo11-seg/resolve/main/onnx/yolo11m-seg-fp32.onnx",
+            "size_mb": 89.9,
+            "note": "FP16 variant also exists (45,049,374 B); fp32 is the pick for accuracy parity with n-seg."
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 640x640, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, centred"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks"
+        },
+        "output": {
+          "output0": "[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients",
+          "output1": "[1,32,160,160] — mask prototypes"
+        },
+        "mask_from_output": "NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image",
+        "accuracy": {
+          "coco_mapmask": 41.5,
+          "note": "Ultralytics docs; n-seg 32.0 for comparison"
+        }
+      },
+      {
+        "id": "yolo11l-seg",
+        "rank": 15,
+        "kind": "yolo-seg",
+        "label": "YOLO11l-seg",
+        "license": "AGPL-3.0 (Ultralytics)",
+        "size_mb_total": 110.9,
+        "input_size": [
+          640,
+          640
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "110.9 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/mobilint/YOLO11l-seg/resolve/main/yolo11l-seg.onnx",
+            "size_mb": 110.9,
+            "note": "Third-party export (mobilint), not Ultralytics/EdgeFirst — verify output tensor names/shapes at bench time before trusting the yolo-seg runner."
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 640x640, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, centred"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks"
+        },
+        "output": {
+          "output0": "[1,116,8400] — EXPECTED, verify at bench time (third-party export)",
+          "output1": "[1,32,160,160] — EXPECTED, verify at bench time"
+        },
+        "mask_from_output": "NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image",
+        "accuracy": {
+          "coco_mapmask": 42.9,
+          "note": "Ultralytics docs"
+        }
+      },
+      {
+        "id": "yolo11s-seg",
+        "rank": 16,
+        "kind": "yolo-seg",
+        "label": "YOLO11s-seg",
+        "license": "AGPL-3.0 (Ultralytics)",
+        "size_mb_total": 40.7,
+        "input_size": [
+          640,
+          640
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "40.7 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/EdgeFirst/yolo11-seg/resolve/main/onnx/yolo11s-seg-fp32.onnx",
+            "size_mb": 40.7
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 640x640, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, centred"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks"
+        },
+        "output": {
+          "output0": "[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients",
+          "output1": "[1,32,160,160] — mask prototypes"
+        },
+        "mask_from_output": "NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image",
+        "accuracy": {
+          "coco_mapmask": 37.8,
+          "note": "Ultralytics docs; bench after m/l"
+        }
+      },
+      {
+        "id": "yolov8m-seg",
+        "rank": 17,
+        "kind": "yolo-seg",
+        "label": "YOLOv8m-seg",
+        "license": "AGPL-3.0 (Ultralytics)",
+        "size_mb_total": 109.4,
+        "input_size": [
+          640,
+          640
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "109.4 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/EdgeFirst/yolov8-seg/resolve/main/onnx/yolov8m-seg-fp32.onnx",
+            "size_mb": 109.4,
+            "note": "EdgeFirst yolov8-seg ships n/s/m only — no prebuilt yolov8x-seg ONNX exists there."
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 640x640, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, centred"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks"
+        },
+        "output": {
+          "output0": "[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients",
+          "output1": "[1,32,160,160] — mask prototypes"
+        },
+        "mask_from_output": "NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image",
+        "accuracy": {
+          "coco_mapmask": 40.8,
+          "note": "Ultralytics docs (v8m-seg)"
+        }
+      },
+      {
+        "id": "yolov8n-seg",
+        "rank": 23,
+        "kind": "yolo-seg",
+        "label": "YOLOv8n-seg",
+        "license": "AGPL-3.0 (Ultralytics)",
+        "size_mb_total": 13.9,
+        "input_size": [
+          640,
+          640
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "13.9 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/EdgeFirst/yolov8-seg/resolve/main/onnx/yolov8n-seg-fp32.onnx",
+            "size_mb": 13.9,
+            "note": "EdgeFirst prebuilt ONNX verified HTTP 200, 13,893,339 B, 2026-11-29."
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 640x640, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, centred"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks"
+        },
+        "output": {
+          "output0": "[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients",
+          "output1": "[1,32,160,160] — mask prototypes"
+        },
+        "mask_from_output": "NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image",
+        "accuracy": {
+          "coco_mapmask": 30.5,
+          "note": "Ultralytics docs (v8n-seg)"
+        }
+      },
+      {
+        "id": "yolov8s-seg",
+        "rank": 24,
+        "kind": "yolo-seg",
+        "label": "YOLOv8s-seg",
+        "license": "AGPL-3.0 (Ultralytics)",
+        "size_mb_total": 47.5,
+        "input_size": [
+          640,
+          640
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "47.5 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/EdgeFirst/yolov8-seg/resolve/main/onnx/yolov8s-seg-fp32.onnx",
+            "size_mb": 47.5,
+            "note": "EdgeFirst prebuilt ONNX verified HTTP 200, 47,518,479 B, 2026-11-29."
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 640x640, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, centred"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks"
+        },
+        "output": {
+          "output0": "[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients",
+          "output1": "[1,32,160,160] — mask prototypes"
+        },
+        "mask_from_output": "NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image",
+        "accuracy": {
+          "coco_mapmask": 36.8,
+          "note": "Ultralytics docs (v8s-seg)"
+        }
+      },
+      {
+        "id": "sam2-tiny",
+        "rank": 18,
+        "kind": "encoder-decoder",
+        "sam2": true,
+        "bench_only": true,
+        "bench_only_reason": "SAM2 was dropped from the tool for crashing Kaleb's phone tab — bench to measure what the tool gives up, do not ship without Kaleb explicitly re-accepting SAM2",
+        "label": "SAM2 Tiny — BENCH-ONLY (dropped from tool; measures what the tool gives up)",
+        "license": "Apache-2.0 (Meta SAM2; SharpAI re-export)",
+        "size_mb_total": 154.9,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "154.9 MB weights is under the ~200 MB line BY WEIGHT, but this exact model crashed Kaleb's phone tab — runtime memory (Hiera activations + high-res feature maps), not weight bytes, was the likely killer. Treat as crash-suspect on mobile regardless of band.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/SharpAI/sam2-hiera-tiny-onnx/resolve/main/encoder.onnx",
+            "size_mb": 134.3,
+            "note": "Do NOT also load encoder.with_runtime_opt.ort (134,451,280 B) — loading both is how the \"~289 MB\" mis-measurement happened. Pick one."
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/SharpAI/sam2-hiera-tiny-onnx/resolve/main/decoder.onnx",
+            "size_mb": 20.6
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "SAM2 normalize (ImageNet mean/std), values float32",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "box prompt encoding UNVERIFIED for this export (README shows points only) — try SAM convention (two points, labels [2,3]) first, record what works"
+        },
+        "encoder_outputs": [
+          "image_embed",
+          "high_res_feats_0",
+          "high_res_feats_1"
+        ],
+        "decoder_inputs": [
+          "image_embed",
+          "high_res_feats_0",
+          "high_res_feats_1",
+          "point_coords",
+          "point_labels",
+          "mask_input",
+          "has_mask_input"
+        ],
+        "decoder_outputs": [
+          "masks",
+          "iou_predictions",
+          "low_res_masks"
+        ],
+        "mask_from_output": "pick the mask with the highest iou_predictions; threshold logits at 0; upsample 256x256 to original image size",
+        "accuracy": {
+          "sa_v_test_jf": 76.5,
+          "note": "No per-size COCO GT-box mIoU published for Tiny; SAM2-B+ is 75.7 (survey)"
+        }
+      },
+      {
+        "id": "sam2-small",
+        "rank": 19,
+        "kind": "encoder-decoder",
+        "sam2": true,
+        "bench_only": true,
+        "bench_only_reason": "SAM2 was dropped from the tool for crashing Kaleb's phone tab — bench to measure what the tool gives up, do not ship without Kaleb explicitly re-accepting SAM2",
+        "label": "SAM2 Small — BENCH-ONLY (dropped from tool; measures what the tool gives up)",
+        "license": "Apache-2.0 (Meta SAM2; SharpAI re-export)",
+        "size_mb_total": 183.3,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "183.3 MB weights is under the ~200 MB line BY WEIGHT, but same Hiera memory-hunger caveat as Tiny — crash-suspect on mobile in practice.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/SharpAI/sam2-hiera-small-onnx/resolve/main/encoder.onnx",
+            "size_mb": 162.7
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/SharpAI/sam2-hiera-small-onnx/resolve/main/decoder.onnx",
+            "size_mb": 20.6
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "SAM2 normalize (ImageNet mean/std), values float32",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "box prompt encoding UNVERIFIED for this export — try SAM convention (two points, labels [2,3]) first, record what works"
+        },
+        "encoder_outputs": [
+          "image_embed",
+          "high_res_feats_0",
+          "high_res_feats_1"
+        ],
+        "decoder_inputs": [
+          "image_embed",
+          "high_res_feats_0",
+          "high_res_feats_1",
+          "point_coords",
+          "point_labels",
+          "mask_input",
+          "has_mask_input"
+        ],
+        "decoder_outputs": [
+          "masks",
+          "iou_predictions",
+          "low_res_masks"
+        ],
+        "mask_from_output": "pick the mask with the highest iou_predictions; threshold logits at 0; upsample 256x256 to original image size",
+        "accuracy": {
+          "sa_v_test_jf": 76.6,
+          "note": "No per-size COCO GT-box mIoU published for Small."
+        }
+      },
+      {
+        "id": "sam2-base-plus",
+        "rank": 20,
+        "kind": "encoder-decoder",
+        "sam2": true,
+        "bench_only": true,
+        "bench_only_reason": "SAM2 was dropped from the tool for crashing Kaleb's phone tab — bench to measure what the tool gives up, do not ship without Kaleb explicitly re-accepting SAM2",
+        "label": "SAM2 Base+ — BENCH-ONLY (dropped from tool; measures what the tool gives up)",
+        "license": "Apache-2.0 (Meta SAM2; SharpAI re-export)",
+        "size_mb_total": 360.4,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "gray-zone",
+        "mobile_note": "360.4 MB weights; unproven on mobile, not safe.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/SharpAI/sam2-hiera-base-plus-onnx/resolve/main/encoder.onnx",
+            "size_mb": 339.8
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/SharpAI/sam2-hiera-base-plus-onnx/resolve/main/decoder.onnx",
+            "size_mb": 20.6
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "SAM2 normalize (ImageNet mean/std), values float32",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "box prompt encoding UNVERIFIED for this export — try SAM convention (two points, labels [2,3]) first, record what works"
+        },
+        "encoder_outputs": [
+          "image_embed",
+          "high_res_feats_0",
+          "high_res_feats_1"
+        ],
+        "decoder_inputs": [
+          "image_embed",
+          "high_res_feats_0",
+          "high_res_feats_1",
+          "point_coords",
+          "point_labels",
+          "mask_input",
+          "has_mask_input"
+        ],
+        "decoder_outputs": [
+          "masks",
+          "iou_predictions",
+          "low_res_masks"
+        ],
+        "mask_from_output": "pick the mask with the highest iou_predictions; threshold logits at 0; upsample 256x256 to original image size",
+        "accuracy": {
+          "coco_gt_box_miou": 75.7,
+          "note": "GT-box mIoU vs SAM-H 77.4 (survey); SA-23 1-click 61.9"
+        }
+      },
+      {
+        "id": "sam2-large",
+        "rank": 21,
+        "kind": "encoder-decoder",
+        "sam2": true,
+        "bench_only": true,
+        "bench_only_reason": "SAM2 was dropped from the tool for crashing Kaleb's phone tab — bench to measure what the tool gives up, do not ship without Kaleb explicitly re-accepting SAM2",
+        "label": "SAM2 Large — BENCH-ONLY (dropped from tool; measures what the tool gives up)",
+        "license": "Apache-2.0 (Meta SAM2; SharpAI re-export)",
+        "size_mb_total": 910,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "mobile-out",
+        "mobile_note": "910.0 MB weights. Desktop bench only.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/SharpAI/sam2-hiera-large-onnx/resolve/main/encoder.onnx",
+            "size_mb": 889.4
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/SharpAI/sam2-hiera-large-onnx/resolve/main/decoder.onnx",
+            "size_mb": 20.6
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "SAM2 normalize (ImageNet mean/std), values float32",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "box prompt encoding UNVERIFIED for this export — try SAM convention (two points, labels [2,3]) first, record what works"
+        },
+        "encoder_outputs": [
+          "image_embed",
+          "high_res_feats_0",
+          "high_res_feats_1"
+        ],
+        "decoder_inputs": [
+          "image_embed",
+          "high_res_feats_0",
+          "high_res_feats_1",
+          "point_coords",
+          "point_labels",
+          "mask_input",
+          "has_mask_input"
+        ],
+        "decoder_outputs": [
+          "masks",
+          "iou_predictions",
+          "low_res_masks"
+        ],
+        "mask_from_output": "pick the mask with the highest iou_predictions; threshold logits at 0; upsample 256x256 to original image size",
+        "accuracy": {
+          "sa_v_test_jf": 79.5,
+          "note": "No per-size COCO GT-box mIoU published for Large; SA-23 1-click 63.6."
+        }
+      },
+      {
+        "id": "sam-vit-b",
+        "rank": 22,
+        "kind": "encoder-decoder",
+        "label": "SAM ViT-B (original SAM reference)",
+        "license": "Apache-2.0",
+        "size_mb_total": 375.9,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "gray-zone",
+        "mobile_note": "375.9 MB weights; unproven on mobile, not safe. Desktop bench only; record only.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/onnx-community/sam-vit-base-ONNX/resolve/main/onnx/vision_encoder.onnx",
+            "size_mb": 359.3,
+            "note": "Single-file export, weights inline. FP16 variant also exists (180,407,076 B) — untested in ORT Web WASM; not the pick."
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/onnx-community/sam-vit-base-ONNX/resolve/main/onnx/prompt_encoder_mask_decoder.onnx",
+            "size_mb": 16.5
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "SAM/ImageNet normalize (transformers preprocessor)",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "UNVERIFIED — transformers.js export; decoder inputs likely image_embeddings + input_points/input_labels (transformers naming), NOT SAM's point_coords/point_labels. Inspect the graph at bench time; do not assume SAM conventions."
+        },
+        "decoder_inputs_unverified": true,
+        "decoder_outputs_unverified": true,
+        "mask_from_output": "threshold mask logits at 0, upsample to original image size",
+        "accuracy": {
+          "sa23_1click_miou": 55.9,
+          "note": "COCO GT-box mIoU for ViT-B not found in the survey excerpt — recorded as unverified, not guessed. SAM-H is 77.4."
+        }
+      },
+      {
+        "id": "tinysam",
+        "rank": 25,
+        "kind": "encoder-decoder",
+        "label": "TinySAM (fp16 encoder)",
+        "license": "Apache-2.0 (xinghaochen/tinysam)",
+        "size_mb_total": 30.5,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "30.5 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "encoder",
+            "parts": [
+              "https://usbkayble.github.io/watermark-remover/arena/models/tinysam_encoder.onnx.b64.1",
+              "https://usbkayble.github.io/watermark-remover/arena/models/tinysam_encoder.onnx.b64.2",
+              "https://usbkayble.github.io/watermark-remover/arena/models/tinysam_encoder.onnx.b64.3"
+            ],
+            "encoding": "base64",
+            "size_mb": 14.1,
+            "sha256": "2724b0394c6734c2d98c05cef4795109c9d3e05308a2ecb4db7a80a76f2c0a85",
+            "note": "Exported 2026-11-29 from xinghaochen/tinysam tinysam.pth (40,708,627 B), opset 17; then cast to FP16 (keep_io_types=True, interface stays float32) SOLELY to fit the GitHub push-files ~16 MiB snapshot limit — the fp32 encoder is 27,969,729 B. fp16-vs-fp32 embedding cosine similarity 0.999999, max abs diff 0.001 on a random input under onnxruntime 1.32.0 CPU. Stored as three base64 text parts (6,280,628 chars each) because the push tool is UTF-8-only and rejects binaries; the harness decodes + concatenates them (see loadModelParts). sha256 is of the reassembled bytes. Hosted in-repo (GitHub Pages) — no prebuilt ONNX exists anywhere."
+          },
+          {
+            "role": "decoder",
+            "parts": [
+              "https://usbkayble.github.io/watermark-remover/arena/models/tinysam_decoder.onnx.b64.1",
+              "https://usbkayble.github.io/watermark-remover/arena/models/tinysam_decoder.onnx.b64.2",
+              "https://usbkayble.github.io/watermark-remover/arena/models/tinysam_decoder.onnx.b64.3"
+            ],
+            "encoding": "base64",
+            "size_mb": 16.4,
+            "sha256": "6b6fd7d5b04632eb15724c6fe5b71dbab2b6d3e787dda2d3f55df76ac9ae9d04",
+            "note": "SamOnnxModel(return_single_mask=True); decoder I/O verified live under onnxruntime 1.32.0 CPU before push. Stored as three base64 text parts (7,283,088 + 7,283,088 + 7,283,084 chars) for the same UTF-8-only push reason; sha256 is of the reassembled bytes."
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "SAM/ImageNet normalize, values float32",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points, labels [2,3], coords in 1024 frame"
+        },
+        "decoder_inputs": [
+          "image_embeddings",
+          "point_coords",
+          "point_labels",
+          "mask_input",
+          "has_mask_input",
+          "orig_im_size"
+        ],
+        "decoder_outputs": [
+          "masks",
+          "iou_predictions",
+          "low_res_masks"
+        ],
+        "mask_from_output": "threshold masks logits at 0; masks already full-res at original image size",
+        "accuracy": {
+          "coco_gtbox_miou": 73.7,
+          "note": "TinySAM paper (COCO GT-box mIoU 73.7, AP 42.3, 10.1 M params)"
+        }
+      },
+      {
+        "id": "yolov12l-seg",
+        "rank": 26,
+        "kind": "yolo-seg",
+        "label": "YOLOv12l-seg",
+        "license": "AGPL-3.0 (Ultralytics)",
+        "size_mb_total": 115.5,
+        "input_size": [
+          640,
+          640
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "115.5 MB weights, under the ~200 MB line.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/Godcraft007/yolov12l-seg-onnx/resolve/main/yolov12l-seg.onnx",
+            "size_mb": 115.5,
+            "note": "Prebuilt ONNX, 115,492,136 B. Graph I/O inspected directly (onnxruntime): input images [1,3,640,640]; output0 [1,116,8400], output1 [1,32,160,160] — byte-for-byte the same contract as the registry yolo-seg models; drops into the existing yolo-seg runner with zero harness changes. Raw pre-NMS output (8400 anchors), no built-in NMS. HOSTED 2026-11-30 on HuggingFace (Godcraft007/yolov12l-seg-onnx) because the original GitHub release URL sends no CORS headers and a browser fetch from github.io fails (\"Failed to fetch\", Phase 4 bench). HF resolve URLs send CORS."
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 640x640, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, centred"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks"
+        },
+        "output": {
+          "output0": "[1,116,8400] — 4 box xywh + 80 class scores + 32 mask coefficients",
+          "output1": "[1,32,160,160] — mask prototypes"
+        },
+        "mask_from_output": "NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image",
+        "accuracy": {
+          "coco_mapmask": 43.2,
+          "note": "Official YOLOv12 repo. Best in-band YOLO-seg mAPmask (vs yolov8m 40.8, yolo11m 41.5, yolo11l 42.9). COCO-proposal caveat applies: all four benched YOLO-seg models scored 0% because proposals do not fire on thin glyphs — bench tests whether a newer/better COCO segmenter breaks the pattern."
+        }
+      },
+      {
+        "id": "yolov8l-seg",
+        "rank": 27,
+        "kind": "yolo-seg",
+        "label": "YOLOv8l-seg",
+        "license": "AGPL-3.0 (Ultralytics)",
+        "size_mb_total": 184.1,
+        "input_size": [
+          640,
+          640
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "184.1 MB weights — borderline: 4 MB over the 180 MB band as the registry counts it (175.6 MiB). Bench only if the band is soft.",
+        "files": [
+          {
+            "role": "single",
+            "url": "https://huggingface.co/mobilint/YOLOv8l-seg/resolve/main/yolov8l-seg.onnx",
+            "size_mb": 184.1,
+            "note": "mobilint fp32 export verified HTTP 200, 184,133,676 B, 2026-11-30. Graph I/O VERIFIED by direct inspection 2026-11-30 (onnxruntime): input \"input\" [1,3,640,640]; output \"output\" [1,116,8400]; prototypes under the Shape-op-artifact name \"onnx::Shape_567\" [1,32,160,160]. The yolo-seg runner resolves output names from the live graph by shape (added 2026-11-30), so this export now runs."
+          }
+        ],
+        "preprocess": {
+          "resize": "letterbox to 640x640, keep aspect",
+          "normalize": "divide by 255 (0..1)",
+          "pad": "114/255, centred"
+        },
+        "prompt": {
+          "type": "auto",
+          "usage": "run once; keep instances whose box overlaps the YOLO26 watermark box (IoU or containment); union their masks"
+        },
+        "output": {
+          "output0": "[1,116,8400] — EXPECTED, verify at bench time (third-party export)",
+          "output1": "[1,32,160,160] — EXPECTED, verify at bench time"
+        },
+        "mask_from_output": "NMS on boxes (conf ~0.25, IoU ~0.7); mask = sigmoid(coeffs . protos), crop to box, threshold 0.5, resize to original image",
+        "accuracy": {
+          "coco_mapmask": 43,
+          "note": "Ultralytics docs — verify at bench time."
+        }
+      },
+      {
+        "id": "slimsam-77",
+        "rank": 28,
+        "kind": "encoder-decoder",
+        "label": "SlimSAM-77 (uniform 77% pruned)",
+        "license": "Apache-2.0",
+        "size_mb_total": 39.8,
+        "input_size": [
+          1024,
+          1024
+        ],
+        "mobile_compat": "likely-fine",
+        "mobile_note": "39.8 MB weights, under the ~200 MB line. Below the 100 MB band — bench as a small-model control row, not a contender.",
+        "files": [
+          {
+            "role": "encoder",
+            "url": "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/main/onnx/vision_encoder.onnx",
+            "size_mb": 23.3,
+            "note": "Xenova transformers export. I/O per skillsafe.ai verification table (onnx.checker + CPU smoke run), NOT re-checked: pixel_values [1,3,1024,1024] -> image_embeddings + image_positional_embeddings [1,256,64,64]."
+          },
+          {
+            "role": "decoder",
+            "url": "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/main/onnx/prompt_encoder_mask_decoder.onnx",
+            "size_mb": 16.6,
+            "note": "Transformers naming: input_points/input_labels + image_embeddings/image_positional_embeddings -> iou_scores, pred_masks [1,1,3,256,256]. Box = two points, labels [2,3]. Best-IoU mask picked (3-mask pick generalised 2026-11-30, see decodeBoxPrompt). fp16 pair also exists (20.7 MB total)."
+          }
+        ],
+        "preprocess": {
+          "resize": "long-side to 1024, keep aspect",
+          "normalize": "SAM/ImageNet normalize (transformers preprocessor)",
+          "pad": "to 1024x1024"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two points, labels [2,3], coords in 1024 frame (transformers naming — same handling as SAM ViT-B)"
+        },
+        "decoder_inputs_unverified": true,
+        "decoder_outputs_unverified": true,
+        "mask_from_output": "pick best-IoU mask; threshold mask logits at 0, upsample to original image size",
+        "accuracy": {
+          "coco_gtbox_miou": null,
+          "note": "No published GT-box mIoU found. Downstream docs admit weakness on thin structures, camouflaged objects, fine boundaries like hair — exactly the glyph task. Expect weak; control row only."
+        }
+      },
+      {
+        "id": "sam3-box",
+        "rank": 29,
+        "kind": "sam3-box",
+        "bench_only": true,
+        "bench_only_reason": "SAM License (Meta) is not open-source — bench to measure, do not ship as the default masker without a licence check",
+        "label": "SAM3 box-prompt (int8, Autognosi)",
+        "license": "SAM License (Meta)",
+        "size_mb_total": 493,
+        "input_size": [
+          1008,
+          1008
+        ],
+        "mobile_compat": "mobile-out",
+        "mobile_note": "493 MB weights. Desktop bench only.",
+        "files": [
+          {
+            "role": "tracker-encoder",
+            "url": "https://huggingface.co/Autognosi/sam3-onnx-vulkan/resolve/main/tracker_vision_encoder/model.onnx",
+            "dataUrl": "https://huggingface.co/Autognosi/sam3-onnx-vulkan/resolve/main/tracker_vision_encoder/model.onnx.data",
+            "size_mb": 483,
+            "note": "External-data model: .onnx stub 5,028,195 B + model.onnx.data (~483 MB). Graph I/O verified locally 2026-12-02 (onnx): pixel_values [1,3,1008,1008] -> image_embeddings_0 [1,32,288,288], _1 [1,64,144,144], _2 [1,256,72,72]. External location is literally \"model.onnx.data\". Loaded via the externalData session option (see loadSam3Box)."
+          },
+          {
+            "role": "prompt-decoder",
+            "url": "https://huggingface.co/Autognosi/sam3-onnx-vulkan/resolve/main/prompt_decoder/model.onnx",
+            "dataUrl": "https://huggingface.co/Autognosi/sam3-onnx-vulkan/resolve/main/prompt_decoder/model.onnx.data",
+            "size_mb": 10,
+            "note": "External-data model: .onnx stub 677,693 B + model.onnx.data (~10 MB). Graph I/O verified locally 2026-12-02: image_embeddings_0/1/2 + input_points [1,1,N,2] float32 + input_labels [1,1,N] int64 -> pred_masks [1,1,4,288,288], iou_scores [1,1,4], object_score_logits [1,1,1]."
+          }
+        ],
+        "preprocess": {
+          "resize": "STRETCH to 1008x1008 (aspect NOT preserved, per Autognosi reference)",
+          "normalize": "(x/255 - 0.5)/0.5, float32",
+          "pad": "none"
+        },
+        "prompt": {
+          "type": "box",
+          "encoding": "two corner points, labels [2,3] int64, coords scaled to the 1008 frame"
+        },
+        "decoder_inputs": [
+          "image_embeddings_0",
+          "image_embeddings_1",
+          "image_embeddings_2",
+          "input_points",
+          "input_labels"
+        ],
+        "decoder_outputs": [
+          "pred_masks [1,1,4,288,288]",
+          "iou_scores [1,1,4]",
+          "object_score_logits [1,1,1]"
+        ],
+        "mask_from_output": "Autognosi pick: stability check on token 0 (inner/outer >= 0.98 at +/-0.05), else best of tokens 1-3 by IoU; threshold logits at 0; bilinear upsample to original image size"
+      },
+      {
+        "id": "sam3-text-watermark",
+        "rank": 30,
+        "kind": "sam3-text",
+        "bench_only": true,
+        "bench_only_reason": "SAM License (Meta) is not open-source — bench to measure, do not ship as the default masker without a licence check",
+        "label": "SAM3 text 'watermark' (int8, no box)",
+        "license": "SAM License (Meta)",
+        "size_mb_total": 889,
+        "input_size": [
+          1008,
+          1008
+        ],
+        "mobile_compat": "mobile-out",
+        "mobile_note": "889 MB weights. Desktop bench only.",
+        "files": [
+          {
+            "role": "vision",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_image_encoder.onnx",
+            "size_mb": 466,
+            "note": "Single-file int8, 488,260,684 B. Input image uint8 [3,1008,1008] (NO batch dim). Outputs vision_pos_enc_0/1/2 + backbone_fpn_0/1/2, all [1,256,...]. Graph I/O verified live 2026-12-02."
+          },
+          {
+            "role": "text",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_language_encoder.onnx",
+            "size_mb": 387,
+            "note": "Single-file int8, 406,087,074 B. Input tokens int32 [1,32] (README says int64 — the graph says int32). Outputs text_attention_mask [1,32] bool, text_memory [32,1,256], text_embeds [32,1,1024]. Graph I/O verified live 2026-12-02."
+          },
+          {
+            "role": "detector",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_decoder.onnx",
+            "size_mb": 35,
+            "note": "Single-file int8, 36,369,646 B. Graph I/O verified live 2026-12-02: inputs original_height/width int32 scalars, vision_pos_enc_2, backbone_fpn_0/1/2, language_mask [1,32] bool, language_features [32,1,256], box_coords [1,1,4] float32 zeros, box_labels [1,1] int32 ones, box_masks [1,1] bool ones; outputs boxes [N,4], scores [N], masks [N,1,H,W] bool at ORIGINAL resolution (already thresholded)."
+          }
+        ],
+        "prompt": "watermark",
+        "promptTokens": [
+          49406,
+          2505,
+          2110,
+          49407,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "promptTokensNote": "CLIP BPE: water(2505) + mark</w>(2110). Verified two ways 2026-12-02: HF tokenizers on Autognosi tokenizer.json, and rusen clip_tokenizer.json encoder map. Format per rusen README: [START=49406, ...bpe..., END=49407, 0-pad to 32]. Tokens are int32 for this graph.",
+        "preprocess": {
+          "resize": "STRETCH to 1008x1008, bilinear",
+          "normalize": "none — uint8 0..255 straight in",
+          "pad": "none"
+        },
+        "detectionThreshold": 0.5,
+        "mask_from_output": "scores > 0.5 (Autognosi default), union the kept bool masks (already full-res); cap at top 10 by score (see runSam3Text — a broad prompt can return 200 full-res masks, which is a memory hazard, esp. on the 4096 image)"
+      },
+      {
+        "id": "sam3-text-logo",
+        "rank": 31,
+        "kind": "sam3-text",
+        "bench_only": true,
+        "bench_only_reason": "SAM License (Meta) is not open-source — bench to measure, do not ship as the default masker without a licence check",
+        "label": "SAM3 text 'logo' (int8, no box)",
+        "license": "SAM License (Meta)",
+        "size_mb_total": 889,
+        "input_size": [
+          1008,
+          1008
+        ],
+        "mobile_compat": "mobile-out",
+        "mobile_note": "889 MB weights. Desktop bench only.",
+        "files": [
+          {
+            "role": "vision",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_image_encoder.onnx",
+            "size_mb": 466,
+            "note": "Same file as sam3-text-watermark (browser-cached after first load)."
+          },
+          {
+            "role": "text",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_language_encoder.onnx",
+            "size_mb": 387,
+            "note": "Same file as sam3-text-watermark."
+          },
+          {
+            "role": "detector",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_decoder.onnx",
+            "size_mb": 35,
+            "note": "Same file as sam3-text-watermark."
+          }
+        ],
+        "prompt": "logo",
+        "promptTokens": [
+          49406,
+          5750,
+          49407,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "promptTokensNote": "CLIP BPE: logo</w>(5750). Verified the same two ways as the watermark tokens.",
+        "preprocess": {
+          "resize": "STRETCH to 1008x1008, bilinear",
+          "normalize": "none — uint8 0..255 straight in",
+          "pad": "none"
+        },
+        "detectionThreshold": 0.5,
+        "mask_from_output": "scores > 0.5, union the kept bool masks (already full-res); cap at top 10 by score"
+      },
+      {
+        "id": "sam3-text-text",
+        "rank": 32,
+        "kind": "sam3-text",
+        "bench_only": true,
+        "bench_only_reason": "SAM License (Meta) is not open-source — bench to measure, do not ship as the default masker without a licence check",
+        "label": "SAM3 text 'text' (int8, no box)",
+        "license": "SAM License (Meta)",
+        "size_mb_total": 889,
+        "input_size": [
+          1008,
+          1008
+        ],
+        "mobile_compat": "mobile-out",
+        "mobile_note": "889 MB weights. Desktop bench only.",
+        "files": [
+          {
+            "role": "vision",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_image_encoder.onnx",
+            "size_mb": 466,
+            "note": "Same file as sam3-text-watermark (browser-cached after first load)."
+          },
+          {
+            "role": "text",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_language_encoder.onnx",
+            "size_mb": 387,
+            "note": "Same file as sam3-text-watermark."
+          },
+          {
+            "role": "detector",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_decoder.onnx",
+            "size_mb": 35,
+            "note": "Same file as sam3-text-watermark."
+          }
+        ],
+        "prompt": "text",
+        "promptTokens": [
+          49406,
+          4160,
+          49407,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "promptTokensNote": "CLIP BPE: text</w>(4160). Verified the same two ways as the watermark tokens. Broad prompt — expect it to also grab the must-not title/caption (high leakage); it is the control for \"does the concept need to be watermark-specific\".",
+        "preprocess": {
+          "resize": "STRETCH to 1008x1008, bilinear",
+          "normalize": "none — uint8 0..255 straight in",
+          "pad": "none"
+        },
+        "detectionThreshold": 0.5,
+        "mask_from_output": "scores > 0.5, union the kept bool masks (already full-res); cap at top 10 by score"
+      },
+      {
+        "id": "sam3-text-watermark-text",
+        "rank": 33,
+        "kind": "sam3-text",
+        "bench_only": true,
+        "bench_only_reason": "SAM License (Meta) is not open-source — bench to measure, do not ship as the default masker without a licence check",
+        "label": "SAM3 text 'watermark text' (int8, no box)",
+        "license": "SAM License (Meta)",
+        "size_mb_total": 889,
+        "input_size": [
+          1008,
+          1008
+        ],
+        "mobile_compat": "mobile-out",
+        "mobile_note": "889 MB weights. Desktop bench only.",
+        "files": [
+          {
+            "role": "vision",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_image_encoder.onnx",
+            "size_mb": 466,
+            "note": "Same file as sam3-text-watermark (browser-cached after first load)."
+          },
+          {
+            "role": "text",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_language_encoder.onnx",
+            "size_mb": 387,
+            "note": "Same file as sam3-text-watermark."
+          },
+          {
+            "role": "detector",
+            "url": "https://huggingface.co/rusen/sam3-browser-int8/resolve/main/sam3_decoder.onnx",
+            "size_mb": 35,
+            "note": "Same file as sam3-text-watermark."
+          }
+        ],
+        "prompt": "watermark text",
+        "promptTokens": [
+          49406,
+          2505,
+          2110,
+          4160,
+          49407,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "promptTokensNote": "CLIP BPE: water(2505) + mark</w>(2110) + text</w>(4160). Verified the same two ways as the watermark tokens. Two-word phrase — tests whether a more specific phrase beats the single word.",
+        "preprocess": {
+          "resize": "STRETCH to 1008x1008, bilinear",
+          "normalize": "none — uint8 0..255 straight in",
+          "pad": "none"
+        },
+        "detectionThreshold": 0.5,
+        "mask_from_output": "scores > 0.5, union the kept bool masks (already full-res); cap at top 10 by score"
+      }
+    ]
+  },
+  "ioLog": {
+    "sam3-box": {
+      "inputs": {
+        "encoder": [
+          "pixel_values"
+        ],
+        "decoder": [
+          "image_embeddings_0",
+          "image_embeddings_1",
+          "image_embeddings_2",
+          "input_points",
+          "input_labels"
+        ]
+      },
+      "outputs": {
+        "encoder": [
+          "image_embeddings_0",
+          "image_embeddings_1",
+          "image_embeddings_2"
+        ],
+        "decoder": [
+          "pred_masks",
+          "iou_scores",
+          "object_score_logits"
+        ]
+      },
+      "provider": "webgpu/webgpu"
+    },
+    "sam3-text-watermark": {
+      "inputs": {
+        "vision": [
+          "image"
+        ],
+        "text": [
+          "tokens"
+        ],
+        "detector": [
+          "original_height",
+          "original_width",
+          "vision_pos_enc_2",
+          "backbone_fpn_0",
+          "backbone_fpn_1",
+          "backbone_fpn_2",
+          "language_mask",
+          "language_features",
+          "box_coords",
+          "box_labels",
+          "box_masks"
+        ]
+      },
+      "outputs": {
+        "vision": [
+          "vision_pos_enc_0",
+          "vision_pos_enc_1",
+          "vision_pos_enc_2",
+          "backbone_fpn_0",
+          "backbone_fpn_1",
+          "backbone_fpn_2"
+        ],
+        "text": [
+          "text_attention_mask",
+          "text_memory",
+          "text_embeds"
+        ],
+        "detector": [
+          "boxes",
+          "scores",
+          "masks"
+        ]
+      },
+      "provider": "webgpu/webgpu/webgpu"
+    },
+    "sam3-text-logo": {
+      "inputs": {
+        "vision": [
+          "image"
+        ],
+        "text": [
+          "tokens"
+        ],
+        "detector": [
+          "original_height",
+          "original_width",
+          "vision_pos_enc_2",
+          "backbone_fpn_0",
+          "backbone_fpn_1",
+          "backbone_fpn_2",
+          "language_mask",
+          "language_features",
+          "box_coords",
+          "box_labels",
+          "box_masks"
+        ]
+      },
+      "outputs": {
+        "vision": [
+          "vision_pos_enc_0",
+          "vision_pos_enc_1",
+          "vision_pos_enc_2",
+          "backbone_fpn_0",
+          "backbone_fpn_1",
+          "backbone_fpn_2"
+        ],
+        "text": [
+          "text_attention_mask",
+          "text_memory",
+          "text_embeds"
+        ],
+        "detector": [
+          "boxes",
+          "scores",
+          "masks"
+        ]
+      },
+      "provider": "webgpu/webgpu/webgpu"
+    },
+    "sam3-text-text": {
+      "inputs": {
+        "vision": [
+          "image"
+        ],
+        "text": [
+          "tokens"
+        ],
+        "detector": [
+          "original_height",
+          "original_width",
+          "vision_pos_enc_2",
+          "backbone_fpn_0",
+          "backbone_fpn_1",
+          "backbone_fpn_2",
+          "language_mask",
+          "language_features",
+          "box_coords",
+          "box_labels",
+          "box_masks"
+        ]
+      },
+      "outputs": {
+        "vision": [
+          "vision_pos_enc_0",
+          "vision_pos_enc_1",
+          "vision_pos_enc_2",
+          "backbone_fpn_0",
+          "backbone_fpn_1",
+          "backbone_fpn_2"
+        ],
+        "text": [
+          "text_attention_mask",
+          "text_memory",
+          "text_embeds"
+        ],
+        "detector": [
+          "boxes",
+          "scores",
+          "masks"
+        ]
+      },
+      "provider": "webgpu/webgpu/webgpu"
+    },
+    "sam3-text-watermark-text": {
+      "inputs": {
+        "vision": [
+          "image"
+        ],
+        "text": [
+          "tokens"
+        ],
+        "detector": [
+          "original_height",
+          "original_width",
+          "vision_pos_enc_2",
+          "backbone_fpn_0",
+          "backbone_fpn_1",
+          "backbone_fpn_2",
+          "language_mask",
+          "language_features",
+          "box_coords",
+          "box_labels",
+          "box_masks"
+        ]
+      },
+      "outputs": {
+        "vision": [
+          "vision_pos_enc_0",
+          "vision_pos_enc_1",
+          "vision_pos_enc_2",
+          "backbone_fpn_0",
+          "backbone_fpn_1",
+          "backbone_fpn_2"
+        ],
+        "text": [
+          "text_attention_mask",
+          "text_memory",
+          "text_embeds"
+        ],
+        "detector": [
+          "boxes",
+          "scores",
+          "masks"
+        ]
+      },
+      "provider": "webgpu/webgpu/webgpu"
+    }
+  },
+  "images": [
+    {
+      "name": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "w": 1024,
+      "h": 768,
+      "yoloBoxes": [
+        {
+          "x": 144.9794189453125,
+          "y": 134.62919921875,
+          "w": 662.5150146484375,
+          "h": 431.414306640625,
+          "score": 0.9024890661239624
+        }
+      ],
+      "yoloMs": 655,
+      "yoloRuns": 1,
+      "wmBoxIdx": 0,
+      "mustnotBoxIdx": -1,
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene.",
+      "gtWmPx": 29648,
+      "gtMustnotPx": 8503,
+      "gtWmBox": null,
+      "gtMustnotBox": null
+    },
+    {
+      "name": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "w": 894,
+      "h": 1280,
+      "yoloBoxes": [
+        {
+          "x": 601.2315063476562,
+          "y": 919.2181396484375,
+          "w": 274.45037841796875,
+          "h": 52.75579833984375,
+          "score": 0.6663548350334167
+        }
+      ],
+      "yoloMs": 97,
+      "yoloRuns": 1,
+      "wmBoxIdx": 0,
+      "mustnotBoxIdx": -1,
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle.",
+      "gtWmPx": 10651,
+      "gtMustnotPx": 0,
+      "gtWmBox": {
+        "x": 601.2315063476562,
+        "y": 919.2181396484375,
+        "w": 274.45037841796875,
+        "h": 52.75579833984375,
+        "score": 0.6663548350334167
+      },
+      "gtMustnotBox": null
+    },
+    {
+      "name": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "w": 1788,
+      "h": 2560,
+      "yoloBoxes": [
+        {
+          "x": 717.290771484375,
+          "y": 979.6185302734375,
+          "w": 957.6717529296875,
+          "h": 113.1380615234375,
+          "score": 0.8256157040596008
+        },
+        {
+          "x": 1293.3546142578125,
+          "y": 1844.26171875,
+          "w": 464.3699951171875,
+          "h": 85.31072998046875,
+          "score": 0.7942683100700378
+        },
+        {
+          "x": 668.6946411132812,
+          "y": 1392.21337890625,
+          "w": 1249.5872802734375,
+          "h": 905.3209228515625,
+          "score": 0.785607099533081
+        }
+      ],
+      "yoloMs": 802,
+      "yoloRuns": 7,
+      "wmBoxIdx": 1,
+      "mustnotBoxIdx": 0,
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle.",
+      "gtWmPx": 27309,
+      "gtMustnotPx": 109212,
+      "gtWmBox": {
+        "x": 1293.3546142578125,
+        "y": 1844.26171875,
+        "w": 464.3699951171875,
+        "h": 85.31072998046875,
+        "score": 0.7942683100700378
+      },
+      "gtMustnotBox": {
+        "x": 717.290771484375,
+        "y": 979.6185302734375,
+        "w": 957.6717529296875,
+        "h": 113.1380615234375,
+        "score": 0.8256157040596008
+      }
+    },
+    {
+      "name": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "w": 4096,
+      "h": 3072,
+      "yoloBoxes": [
+        {
+          "x": 1280,
+          "y": 1536,
+          "w": 485.94953613281245,
+          "h": 673.1542236328124,
+          "score": 0.8659208416938782
+        },
+        {
+          "x": 3002.078125,
+          "y": 988.203955078125,
+          "w": 266.594677734375,
+          "h": 516.27392578125,
+          "score": 0.8389232158660889
+        },
+        {
+          "x": 389.1578125,
+          "y": 440.51240234375,
+          "w": 3065.753125,
+          "h": 1848.40244140625,
+          "score": 0.8176392912864685
+        },
+        {
+          "x": 2565.7409057617188,
+          "y": 460.02619628906245,
+          "w": 984.4763305664062,
+          "h": 868.3008544921875,
+          "score": 0.736488938331604
+        },
+        {
+          "x": 1169.2381347656249,
+          "y": 1910.941162109375,
+          "w": 367.1806640625,
+          "h": 332.101171875,
+          "score": 0.6971101760864258
+        },
+        {
+          "x": 1372.7765380859375,
+          "y": 1536,
+          "w": 1155.008056640625,
+          "h": 265.5292053222656,
+          "score": 0.6671100854873657
+        }
+      ],
+      "yoloMs": 1033,
+      "yoloRuns": 10,
+      "wmBoxIdx": 0,
+      "mustnotBoxIdx": -1,
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene.",
+      "gtWmPx": 414429,
+      "gtMustnotPx": 114813,
+      "gtWmBox": null,
+      "gtMustnotBox": null
+    }
+  ],
+  "results": [
+    {
+      "model": "sam3-box",
+      "modelLabel": "SAM3 box-prompt (int8, Autognosi)",
+      "benchOnly": true,
+      "image": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "opacity": "on",
+      "coverage": 73.7,
+      "leakage": 0.3,
+      "mustnotCoverage": 1,
+      "maskPx": 29329,
+      "wmGtPx": 29648,
+      "mustnotHitPx": 88,
+      "encodeMs": 145584,
+      "decodeMsPerBox": 941.3,
+      "runMs": null,
+      "loadMs": 59166,
+      "heapPeakMB": 574.9,
+      "heapBeforeMB": 82.2,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "token 3 iou=0.84, present=23.6; opacity dropped 3",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-box",
+      "modelLabel": "SAM3 box-prompt (int8, Autognosi)",
+      "benchOnly": true,
+      "image": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "opacity": "off",
+      "coverage": 73.7,
+      "leakage": 0.9,
+      "mustnotCoverage": 3.1,
+      "maskPx": 29663,
+      "wmGtPx": 29648,
+      "mustnotHitPx": 260,
+      "encodeMs": 145584,
+      "decodeMsPerBox": 941.3,
+      "runMs": null,
+      "loadMs": 59166,
+      "heapPeakMB": 574.9,
+      "heapBeforeMB": 82.2,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "token 3 iou=0.84, present=23.6",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-box",
+      "modelLabel": "SAM3 box-prompt (int8, Autognosi)",
+      "benchOnly": true,
+      "image": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "opacity": "on",
+      "coverage": 0.3,
+      "leakage": 0,
+      "mustnotCoverage": null,
+      "maskPx": 30,
+      "wmGtPx": 10651,
+      "mustnotHitPx": 0,
+      "encodeMs": 204534,
+      "decodeMsPerBox": 525,
+      "runMs": null,
+      "loadMs": 59166,
+      "heapPeakMB": 574.9,
+      "heapBeforeMB": 82.2,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "token 0 iou=0.80, present=21.5; opacity dropped 1",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-box",
+      "modelLabel": "SAM3 box-prompt (int8, Autognosi)",
+      "benchOnly": true,
+      "image": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "opacity": "off",
+      "coverage": 58,
+      "leakage": 0,
+      "mustnotCoverage": null,
+      "maskPx": 6180,
+      "wmGtPx": 10651,
+      "mustnotHitPx": 0,
+      "encodeMs": 204534,
+      "decodeMsPerBox": 525,
+      "runMs": null,
+      "loadMs": 59166,
+      "heapPeakMB": 574.9,
+      "heapBeforeMB": 82.2,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "token 0 iou=0.80, present=21.5",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-box",
+      "modelLabel": "SAM3 box-prompt (int8, Autognosi)",
+      "benchOnly": true,
+      "image": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "opacity": "on",
+      "coverage": 0.3,
+      "leakage": 49.9,
+      "mustnotCoverage": 34.8,
+      "maskPx": 76022,
+      "wmGtPx": 27309,
+      "mustnotHitPx": 37952,
+      "encodeMs": 204686,
+      "decodeMsPerBox": 525.1,
+      "runMs": null,
+      "loadMs": 59166,
+      "heapPeakMB": 574.9,
+      "heapBeforeMB": 82.2,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "token 0 iou=0.81, present=22.3 | token 0 iou=0.87, present=20.9 | token 1 iou=0.35, present=23.1; opacity dropped 1",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-box",
+      "modelLabel": "SAM3 box-prompt (int8, Autognosi)",
+      "benchOnly": true,
+      "image": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "opacity": "off",
+      "coverage": 76.9,
+      "leakage": 38.2,
+      "mustnotCoverage": 34.8,
+      "maskPx": 99275,
+      "wmGtPx": 27309,
+      "mustnotHitPx": 37952,
+      "encodeMs": 204686,
+      "decodeMsPerBox": 525.1,
+      "runMs": null,
+      "loadMs": 59166,
+      "heapPeakMB": 574.9,
+      "heapBeforeMB": 82.2,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "token 0 iou=0.81, present=22.3 | token 0 iou=0.87, present=20.9 | token 1 iou=0.35, present=23.1",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-box",
+      "modelLabel": "SAM3 box-prompt (int8, Autognosi)",
+      "benchOnly": true,
+      "image": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "opacity": "on",
+      "coverage": 24,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 369435,
+      "wmGtPx": 414429,
+      "mustnotHitPx": 0,
+      "encodeMs": 168231,
+      "decodeMsPerBox": 556.7,
+      "runMs": null,
+      "loadMs": 59166,
+      "heapPeakMB": 574.9,
+      "heapBeforeMB": 82.2,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "token 0 iou=0.61, present=20.9 | token 1 iou=0.61, present=22.4 | token 1 iou=0.79, present=24.2 | token 0 iou=0.69, present=22.9 | token 0 iou=0.86, present=20.8 | token 0 iou=0.41, present=21.1; opacity dropped 13",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-box",
+      "modelLabel": "SAM3 box-prompt (int8, Autognosi)",
+      "benchOnly": true,
+      "image": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "opacity": "off",
+      "coverage": 24,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 372040,
+      "wmGtPx": 414429,
+      "mustnotHitPx": 0,
+      "encodeMs": 168231,
+      "decodeMsPerBox": 556.7,
+      "runMs": null,
+      "loadMs": 59166,
+      "heapPeakMB": 574.9,
+      "heapBeforeMB": 82.2,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "token 0 iou=0.61, present=20.9 | token 1 iou=0.61, present=22.4 | token 1 iou=0.79, present=24.2 | token 0 iou=0.69, present=22.9 | token 0 iou=0.86, present=20.8 | token 0 iou=0.41, present=21.1",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-watermark",
+      "modelLabel": "SAM3 text 'watermark' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 29648,
+      "mustnotHitPx": 0,
+      "encodeMs": 208884,
+      "decodeMsPerBox": 16751,
+      "runMs": null,
+      "loadMs": 45607,
+      "heapPeakMB": 1173.1,
+      "heapBeforeMB": 397.7,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-watermark",
+      "modelLabel": "SAM3 text 'watermark' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 29648,
+      "mustnotHitPx": 0,
+      "encodeMs": 208884,
+      "decodeMsPerBox": 16751,
+      "runMs": null,
+      "loadMs": 45607,
+      "heapPeakMB": 1173.1,
+      "heapBeforeMB": 397.7,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-watermark",
+      "modelLabel": "SAM3 text 'watermark' (int8, no box)",
+      "benchOnly": true,
+      "image": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": null,
+      "maskPx": 4267,
+      "wmGtPx": 10651,
+      "mustnotHitPx": 0,
+      "encodeMs": 204227,
+      "decodeMsPerBox": 14834,
+      "runMs": null,
+      "loadMs": 45607,
+      "heapPeakMB": 1173.1,
+      "heapBeforeMB": 397.7,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "2 detections, 2 > 0.5; top: 0.73 @[654,928 217x32], 0.71 @[651,1239 211x35]; opacity dropped 1",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-watermark",
+      "modelLabel": "SAM3 text 'watermark' (int8, no box)",
+      "benchOnly": true,
+      "image": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "opacity": "off",
+      "coverage": 41.5,
+      "leakage": 0,
+      "mustnotCoverage": null,
+      "maskPx": 8691,
+      "wmGtPx": 10651,
+      "mustnotHitPx": 0,
+      "encodeMs": 204227,
+      "decodeMsPerBox": 14834,
+      "runMs": null,
+      "loadMs": 45607,
+      "heapPeakMB": 1173.1,
+      "heapBeforeMB": 397.7,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "2 detections, 2 > 0.5; top: 0.73 @[654,928 217x32], 0.71 @[651,1239 211x35]",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-watermark",
+      "modelLabel": "SAM3 text 'watermark' (int8, no box)",
+      "benchOnly": true,
+      "image": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 17005,
+      "wmGtPx": 27309,
+      "mustnotHitPx": 0,
+      "encodeMs": 205785,
+      "decodeMsPerBox": 14721,
+      "runMs": null,
+      "loadMs": 45607,
+      "heapPeakMB": 1173.1,
+      "heapBeforeMB": 397.7,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "2 detections, 2 > 0.5; top: 0.73 @[1309,1857 432x64], 0.69 @[1302,2478 420x72]; opacity dropped 1",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-watermark",
+      "modelLabel": "SAM3 text 'watermark' (int8, no box)",
+      "benchOnly": true,
+      "image": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "opacity": "off",
+      "coverage": 64.9,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 34892,
+      "wmGtPx": 27309,
+      "mustnotHitPx": 0,
+      "encodeMs": 205785,
+      "decodeMsPerBox": 14721,
+      "runMs": null,
+      "loadMs": 45607,
+      "heapPeakMB": 1173.1,
+      "heapBeforeMB": 397.7,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "2 detections, 2 > 0.5; top: 0.73 @[1309,1857 432x64], 0.69 @[1302,2478 420x72]",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-watermark",
+      "modelLabel": "SAM3 text 'watermark' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 414429,
+      "mustnotHitPx": 0,
+      "encodeMs": 204999,
+      "decodeMsPerBox": 14727,
+      "runMs": null,
+      "loadMs": 45607,
+      "heapPeakMB": 1173.1,
+      "heapBeforeMB": 397.7,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-watermark",
+      "modelLabel": "SAM3 text 'watermark' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 414429,
+      "mustnotHitPx": 0,
+      "encodeMs": 204999,
+      "decodeMsPerBox": 14727,
+      "runMs": null,
+      "loadMs": 45607,
+      "heapPeakMB": 1173.1,
+      "heapBeforeMB": 397.7,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-logo",
+      "modelLabel": "SAM3 text 'logo' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 29648,
+      "mustnotHitPx": 0,
+      "encodeMs": 209881,
+      "decodeMsPerBox": 14650,
+      "runMs": null,
+      "loadMs": 8792,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 581.6,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-logo",
+      "modelLabel": "SAM3 text 'logo' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 29648,
+      "mustnotHitPx": 0,
+      "encodeMs": 209881,
+      "decodeMsPerBox": 14650,
+      "runMs": null,
+      "loadMs": 8792,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 581.6,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-logo",
+      "modelLabel": "SAM3 text 'logo' (int8, no box)",
+      "benchOnly": true,
+      "image": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": null,
+      "maskPx": 0,
+      "wmGtPx": 10651,
+      "mustnotHitPx": 0,
+      "encodeMs": 211175,
+      "decodeMsPerBox": 14707,
+      "runMs": null,
+      "loadMs": 8792,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 581.6,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-logo",
+      "modelLabel": "SAM3 text 'logo' (int8, no box)",
+      "benchOnly": true,
+      "image": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": null,
+      "maskPx": 0,
+      "wmGtPx": 10651,
+      "mustnotHitPx": 0,
+      "encodeMs": 211175,
+      "decodeMsPerBox": 14707,
+      "runMs": null,
+      "loadMs": 8792,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 581.6,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-logo",
+      "modelLabel": "SAM3 text 'logo' (int8, no box)",
+      "benchOnly": true,
+      "image": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 27309,
+      "mustnotHitPx": 0,
+      "encodeMs": 210400,
+      "decodeMsPerBox": 14439,
+      "runMs": null,
+      "loadMs": 8792,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 581.6,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-logo",
+      "modelLabel": "SAM3 text 'logo' (int8, no box)",
+      "benchOnly": true,
+      "image": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 27309,
+      "mustnotHitPx": 0,
+      "encodeMs": 210400,
+      "decodeMsPerBox": 14439,
+      "runMs": null,
+      "loadMs": 8792,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 581.6,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-logo",
+      "modelLabel": "SAM3 text 'logo' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 414429,
+      "mustnotHitPx": 0,
+      "encodeMs": 208712,
+      "decodeMsPerBox": 14820,
+      "runMs": null,
+      "loadMs": 8792,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 581.6,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-logo",
+      "modelLabel": "SAM3 text 'logo' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 414429,
+      "mustnotHitPx": 0,
+      "encodeMs": 208712,
+      "decodeMsPerBox": 14820,
+      "runMs": null,
+      "loadMs": 8792,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 581.6,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-text",
+      "modelLabel": "SAM3 text 'text' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 29648,
+      "mustnotHitPx": 0,
+      "encodeMs": 219934,
+      "decodeMsPerBox": 14840,
+      "runMs": null,
+      "loadMs": 8635,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-text",
+      "modelLabel": "SAM3 text 'text' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 29648,
+      "mustnotHitPx": 0,
+      "encodeMs": 219934,
+      "decodeMsPerBox": 14840,
+      "runMs": null,
+      "loadMs": 8635,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-text",
+      "modelLabel": "SAM3 text 'text' (int8, no box)",
+      "benchOnly": true,
+      "image": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": null,
+      "maskPx": 0,
+      "wmGtPx": 10651,
+      "mustnotHitPx": 0,
+      "encodeMs": 221466,
+      "decodeMsPerBox": 14782,
+      "runMs": null,
+      "loadMs": 8635,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-text",
+      "modelLabel": "SAM3 text 'text' (int8, no box)",
+      "benchOnly": true,
+      "image": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": null,
+      "maskPx": 0,
+      "wmGtPx": 10651,
+      "mustnotHitPx": 0,
+      "encodeMs": 221466,
+      "decodeMsPerBox": 14782,
+      "runMs": null,
+      "loadMs": 8635,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-text",
+      "modelLabel": "SAM3 text 'text' (int8, no box)",
+      "benchOnly": true,
+      "image": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 27309,
+      "mustnotHitPx": 0,
+      "encodeMs": 221653,
+      "decodeMsPerBox": 14725,
+      "runMs": null,
+      "loadMs": 8635,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-text",
+      "modelLabel": "SAM3 text 'text' (int8, no box)",
+      "benchOnly": true,
+      "image": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 27309,
+      "mustnotHitPx": 0,
+      "encodeMs": 221653,
+      "decodeMsPerBox": 14725,
+      "runMs": null,
+      "loadMs": 8635,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-text",
+      "modelLabel": "SAM3 text 'text' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 414429,
+      "mustnotHitPx": 0,
+      "encodeMs": 219585,
+      "decodeMsPerBox": 14804,
+      "runMs": null,
+      "loadMs": 8635,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-text",
+      "modelLabel": "SAM3 text 'text' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 414429,
+      "mustnotHitPx": 0,
+      "encodeMs": 219585,
+      "decodeMsPerBox": 14804,
+      "runMs": null,
+      "loadMs": 8635,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-watermark-text",
+      "modelLabel": "SAM3 text 'watermark text' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 29648,
+      "mustnotHitPx": 0,
+      "encodeMs": 220391,
+      "decodeMsPerBox": 14852,
+      "runMs": null,
+      "loadMs": 8415,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016.1,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-watermark-text",
+      "modelLabel": "SAM3 text 'watermark text' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample.png (generated, loadSample geometry)",
+      "kind": "sample",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 29648,
+      "mustnotHitPx": 0,
+      "encodeMs": 220391,
+      "decodeMsPerBox": 14852,
+      "runMs": null,
+      "loadMs": 8415,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016.1,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-watermark-text",
+      "modelLabel": "SAM3 text 'watermark text' (int8, no box)",
+      "benchOnly": true,
+      "image": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": null,
+      "maskPx": 0,
+      "wmGtPx": 10651,
+      "mustnotHitPx": 0,
+      "encodeMs": 211252,
+      "decodeMsPerBox": 14737,
+      "runMs": null,
+      "loadMs": 8415,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016.1,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-watermark-text",
+      "modelLabel": "SAM3 text 'watermark text' (int8, no box)",
+      "benchOnly": true,
+      "image": "CC0C95C3-C49B-41A2-B5CB-1D4A04D7F2E4-photo-0948B0F2-640B-4D69-B726-DE047BEBB077.jpg",
+      "kind": "comic",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": null,
+      "maskPx": 0,
+      "wmGtPx": 10651,
+      "mustnotHitPx": 0,
+      "encodeMs": 211252,
+      "decodeMsPerBox": 14737,
+      "runMs": null,
+      "loadMs": 8415,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016.1,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-watermark-text",
+      "modelLabel": "SAM3 text 'watermark text' (int8, no box)",
+      "benchOnly": true,
+      "image": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 27309,
+      "mustnotHitPx": 0,
+      "encodeMs": 210239,
+      "decodeMsPerBox": 15120,
+      "runMs": null,
+      "loadMs": 8415,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016.1,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-watermark-text",
+      "modelLabel": "SAM3 text 'watermark text' (int8, no box)",
+      "benchOnly": true,
+      "image": "comic-2x.jpg",
+      "kind": "comic-2x",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 27309,
+      "mustnotHitPx": 0,
+      "encodeMs": 210239,
+      "decodeMsPerBox": 15120,
+      "runMs": null,
+      "loadMs": 8415,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016.1,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "comic-proxy",
+      "gtNote": "Watermark GT is a high-pass stroke proxy inside the selected YOLO box (not hand-marked glyphs). Must-not GT is the selected speech-bubble YOLO box as a rectangle."
+    },
+    {
+      "model": "sam3-text-watermark-text",
+      "modelLabel": "SAM3 text 'watermark text' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "opacity": "on",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 414429,
+      "mustnotHitPx": 0,
+      "encodeMs": 206236,
+      "decodeMsPerBox": 15381,
+      "runMs": null,
+      "loadMs": 8415,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016.1,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5; opacity dropped 0",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    },
+    {
+      "model": "sam3-text-watermark-text",
+      "modelLabel": "SAM3 text 'watermark text' (int8, no box)",
+      "benchOnly": true,
+      "image": "sample-4096x3072.png",
+      "kind": "sample-4096",
+      "opacity": "off",
+      "coverage": 0,
+      "leakage": 0,
+      "mustnotCoverage": 0,
+      "maskPx": 0,
+      "wmGtPx": 414429,
+      "mustnotHitPx": 0,
+      "encodeMs": 206236,
+      "decodeMsPerBox": 15381,
+      "runMs": null,
+      "loadMs": 8415,
+      "heapPeakMB": 1185.2,
+      "heapBeforeMB": 1016.1,
+      "provider": "webgpu",
+      "status": "ok",
+      "notes": "0 detections, 0 > 0.5",
+      "gtKind": "sample-glyphs",
+      "gtNote": "Exact glyph pixels re-rendered from the loadSample geometry (watermark at alpha 1.0 on black; title/caption likewise). 4096 version assumes a 4x render of the same scene."
+    }
+  ],
+  "ranking": [
+    {
+      "model": "sam3-text-watermark",
+      "label": "SAM3 text 'watermark' (int8, no box)",
+      "benchOnly": true,
+      "n": 8,
+      "meanCoverage": 13.3,
+      "meanLeakage": 0,
+      "meanMaskPx": 8107,
+      "heapPeakMB": 1173.1
+    },
+    {
+      "model": "sam3-text-logo",
+      "label": "SAM3 text 'logo' (int8, no box)",
+      "benchOnly": true,
+      "n": 8,
+      "meanCoverage": 0,
+      "meanLeakage": 0,
+      "meanMaskPx": 0,
+      "heapPeakMB": 1185.2
+    },
+    {
+      "model": "sam3-text-text",
+      "label": "SAM3 text 'text' (int8, no box)",
+      "benchOnly": true,
+      "n": 8,
+      "meanCoverage": 0,
+      "meanLeakage": 0,
+      "meanMaskPx": 0,
+      "heapPeakMB": 1185.2
+    },
+    {
+      "model": "sam3-text-watermark-text",
+      "label": "SAM3 text 'watermark text' (int8, no box)",
+      "benchOnly": true,
+      "n": 8,
+      "meanCoverage": 0,
+      "meanLeakage": 0,
+      "meanMaskPx": 0,
+      "heapPeakMB": 1185.2
+    },
+    {
+      "model": "sam3-box",
+      "label": "SAM3 box-prompt (int8, Autognosi)",
+      "benchOnly": true,
+      "n": 8,
+      "meanCoverage": 41.4,
+      "meanLeakage": 11.2,
+      "meanMaskPx": 122747,
+      "heapPeakMB": 574.9
+    }
+  ],
+  "rankingRule": "Mean coverage descending, with mean leakage <= 5% ranked above mean leakage > 5%. RAM is a hard gate on the DESKTOP bench environment: any model that crashes the tab (no rows) or fails to load/run is out regardless of quality; phone behaviour is recorded separately if tested but is no longer the gate. SAM2 (all sizes) and EdgeSAM-3x are bench-only (SAM2 dropped from the tool for crashing Kaleb's phone tab — do not ship without Kaleb explicitly re-accepting it; EdgeSAM-3x is NTU S-Lab 1.0 non-commercial — do not ship)."
+}
