@@ -762,3 +762,44 @@ box model's 58%/76.9%, and 0% on both samples vs 73.7%/24%. The
 narrow-validation caveat stands: the two comic images are the same
 image at two scales, and the samples are synthetic — a wider set of
 real watermarked images is still the missing test.
+
+## Validation set v2 (2026-12-02) — wider text-vs-box test
+
+Built because the Phase 5 verdict rests on a narrow set (4 images, two
+the same comic at two scales, plus synthetic samples) and Kaleb would not
+judge text-vs-box on that alone. Four synthetic 1024x768 styles, exact
+GT, hosted on HuggingFace (`Godcraft007/watermark-validation-v2`) —
+the GitHub snapshot push is UTF-8-only, so the 1.5 MB PNGs cannot go
+through it; HF resolve URLs send CORS (verified Dec 2). Generator:
+`~/workspace/watermark-test-set-v2/generate.py` (manifest.json
+alongside it). Load with the "Load v2 validation set" button — GT
+masks attach up front, so scoring needs no YOLO box (the
+box-prompted runners still use the YOLO boxes, as usual).
+
+- **v2-tiktok-handle** — opaque @example.creator handle bottom-right,
+  GT 6,968 px (0.89%). Must-not: red "~ maria" signature bottom-left,
+  fixed rect (22,690,150x48) from the generator geometry. Tests whether
+  text prompts mask the signature (the comic failure mode).
+- **v2-stock-diagonal** — semi-transparent "STOCK PHOTO" diagonal,
+  -25 deg, alpha 115/255, GT 21,344 px (2.71%). Different angle/alpha
+  from the sample text missed. No must-not.
+- **v2-translucent-logo** — centred translucent circular logo + "ACME"
+  wordmark, alpha 90/255, GT 10,343 px (1.32%). Tests whether 'logo'
+  fires where 'watermark' may not. No must-not.
+- **v2-corner-bug** — small opaque "© 2026 NEWS" corner bug top-left,
+  GT 9,348 px (1.19%). Must-not: opaque caption "A quiet street at
+  dusk" bottom-left, fixed rect (18,700,400x50).
+
+GT convention matches the sample: a pixel is watermark iff the
+watermark layer's alpha > 0. Must-not rects are approximate (same
+caveat as the comic proxy: the rectangle includes background, so
+leakage counts mask pixels anywhere in the rect, not only on glyphs).
+Limits, stated plainly: the backgrounds are synthetic, not real
+photos — wider styles, but still not real-image validation. A real
+watermarked image from Kaleb's friend remains the best addition.
+
+Run brief (not yet run): load the v2 set, run YOLO detect, check the
+per-image box picks, run ONLY the 5 SAM3 rows (ranks 29-33), opacity
+Both, WebGPU, Copy Results + Export JSON. Estimate ~1 hour (SAM3
+vision encode ran ~145-205 s/image in Phase 5). XL0 + FastSAM-s as
+controls is a follow-up option, not in this run.

@@ -985,18 +985,41 @@ function buildComicGT(img, wmBox, mustnotBox) {
 }
 
 // ---------------------------------------------------------------- image slots
+// Validation set v2 (2026-12-02): four synthetic watermark styles with
+// exact GT masks, hosted on HuggingFace (Godcraft007/watermark-
+// validation-v2) — the GitHub snapshot push is UTF-8-only, so the 1.5 MB
+// PNGs cannot go through it. HF resolve URLs send CORS
+// (Access-Control-Allow-Origin echoes the origin, verified Dec 2), so
+// the arena page fetches them fine. GT = watermark-layer alpha > 0
+// (see ~/workspace/watermark-test-set-v2/generate.py). Must-not rects
+// are fixed rectangles from the generator geometry — the signature /
+// caption are drawn on the base image, never in the GT mask. Same
+// caveat as the comic proxy: a rectangle includes background, so
+// leakage counts mask pixels anywhere in the rect, not only on glyphs.
+const V2_BASE = 'https://huggingface.co/Godcraft007/watermark-validation-v2/resolve/main/';
+const V2_SET = [
+  { file: 'v2-tiktok-handle', kind: 'v2-tiktok-handle', label: 'TikTok handle (opaque, bottom-right)',
+    mustnot: { x: 22, y: 690, w: 150, h: 48 }, mustnotNote: 'red "~ maria" signature bottom-left' },
+  { file: 'v2-stock-diagonal', kind: 'v2-stock-diagonal', label: 'Stock diagonal (semi-transparent, -25 deg)',
+    mustnot: null, mustnotNote: null },
+  { file: 'v2-translucent-logo', kind: 'v2-translucent-logo', label: 'Translucent logo (centred, alpha 90)',
+    mustnot: null, mustnotNote: null },
+  { file: 'v2-corner-bug', kind: 'v2-corner-bug', label: 'Corner bug (opaque, top-left)',
+    mustnot: { x: 18, y: 700, w: 400, h: 50 }, mustnotNote: 'opaque caption "A quiet street at dusk" bottom-left' },
+];
 function guessKind(file, w, h) {
+  for (const v of V2_SET) if (file.indexOf(v.file) === 0) return v.kind;
   if (w === 1024 && h === 768) return 'sample';
   if (w === 4096 && h === 3072) return 'sample-4096';
   if (w === 894 && h === 1280) return 'comic';
   if (w === 1788 && h === 2560) return 'comic-2x';
   return 'generic';
 }
-function addImage(name, rgba, w, h) {
-  const kind = guessKind(name, w, h);
+function addImage(name, rgba, w, h, opts) {
+  const kind = (opts && opts.kind) || guessKind(name, w, h);
   const img = {
     id: 'img' + (state.images.length + 1), name, kind, w, h, rgba,
-    yoloBoxes: null, yoloMs: null, gt: null, lumBlur: null,
+    yoloBoxes: null, yoloMs: null, gt: (opts && opts.gt) || null, lumBlur: null,
     wmBoxIdx: 0, mustnotBoxIdx: -1, mustnotPicked: false,
   };
   state.images.push(img);
@@ -1028,6 +1051,53 @@ function generateSample() {
   const img = addImage('sample.png (generated, loadSample geometry)', new Uint8ClampedArray(data), w, h);
   log('Sample generated exactly like the main tool loadSample (1024x768, diagonal watermark alpha 0.45, opaque title/caption).');
   return img;
+}
+function decodeImageURL(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const data = ctx.getImageData(0, 0, c.width, c.height).data;
+      resolve({ data: new Uint8ClampedArray(data), w: c.width, h: c.height });
+    };
+    img.onerror = () => reject(new Error('Could not read ' + url));
+    img.src = url;
+  });
+}
+// Load the v2 validation set from HuggingFace (resolve URLs send CORS).
+// Each image's GT mask PNG is an L-mode white-on-black mask: R channel
+// > 0 is a watermark pixel. The GT is attached to the image up front, so
+// buildGTFor returns it as-is — no YOLO box is needed for scoring (the
+// box-prompted runners still use the YOLO boxes, as usual).
+async function loadV2Set() {
+  for (const v of V2_SET) {
+    setStatus('Loading v2 image ' + v.file + '…');
+    const pic = await decodeImageURL(V2_BASE + v.file + '.png');
+    const gtPic = await decodeImageURL(V2_BASE + v.file + '-gt.png');
+    if (pic.w !== gtPic.w || pic.h !== gtPic.h) throw new Error(v.file + ': image and GT mask sizes differ (' + pic.w + 'x' + pic.h + ' vs ' + gtPic.w + 'x' + gtPic.h + ')');
+    const n = pic.w * pic.h;
+    const wm = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (gtPic.data[i * 4] > 0) wm[i] = 1;
+    const mustnot = new Uint8Array(n);
+    if (v.mustnot) {
+      const mx0 = Math.max(0, v.mustnot.x), my0 = Math.max(0, v.mustnot.y);
+      const mx1 = Math.min(pic.w, v.mustnot.x + v.mustnot.w), my1 = Math.min(pic.h, v.mustnot.y + v.mustnot.h);
+      for (let y = my0; y < my1; y++) for (let x = mx0; x < mx1; x++) mustnot[y * pic.w + x] = 1;
+    }
+    const gt = {
+      kind: 'v2-exact',
+      wm, mustnot,
+      wmPx: maskPixelCount(wm), mustnotPx: maskPixelCount(mustnot),
+      mustnotBox: v.mustnot ? { x: v.mustnot.x, y: v.mustnot.y, w: v.mustnot.w, h: v.mustnot.h, score: null } : null,
+      note: 'Exact GT mask from the v2 generator (watermark-layer alpha > 0).' + (v.mustnotNote ? ' Must-not is a fixed rectangle from the generator geometry: ' + v.mustnotNote + '.' : ' No must-not region on this image.'),
+    };
+    addImage(v.file + '.png', pic.data, pic.w, pic.h, { kind: v.kind, gt });
+    log('v2 image loaded: ' + v.file + ' — GT ' + gt.wmPx + ' px, must-not ' + gt.mustnotPx + ' px.');
+  }
+  log('v2 validation set loaded (4 images, exact GT). YOLO detect still needed before benching.');
 }
 
 // ---------------------------------------------------------------- YOLO26 (ported from worker.js — same model, same recipe)
@@ -2655,6 +2725,7 @@ function init() {
     ? 'performance.memory available — heap will be recorded.'
     : 'performance.memory NOT available in this browser — heap will be recorded as n/a (Chrome-only). Load time and timings still apply.';
   $('generate-sample').addEventListener('click', () => { generateSample(); });
+  $('load-v2-set').addEventListener('click', () => { loadV2Set().catch((e) => setStatus('v2 load error: ' + describeError(e))); });
   $('image-files').addEventListener('change', async (e) => {
     for (const f of e.target.files) {
       try { await loadImageFile(f); } catch (err) { log('Could not load ' + f.name + ': ' + describeError(err)); }

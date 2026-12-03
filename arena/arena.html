@@ -20,15 +20,17 @@
 <main>
   <section class="card" aria-labelledby="h-images">
     <h2 id="h-images">1 · Test images</h2>
-    <p>Images are picked locally in this browser — the comic files are <strong>not</strong> on the public site and are never baked into this repo. Expected set (in bench order):</p>
+    <p>Images are picked locally in this browser — the comic files are <strong>not</strong> on the public site and are never baked into this repo. The v2 validation set is the exception: its four images are synthetic (drawn by a generator, no real photo), so they are hosted on HuggingFace and load with one button. Expected set (in bench order):</p>
     <ol>
       <li>Sample — generated in-app (1024×768, diagonal watermark alpha 0.45, opaque title/caption)</li>
       <li>Comic — 894×1280, “@ba.annan” watermark</li>
       <li>Comic 2× — 1788×2560 (same comic, 2× upscale)</li>
       <li>Sample 4096 — 4096×3072 (same sample scene, 4×)</li>
+      <li>v2 validation set — four synthetic 1024×768 watermark styles with exact GT: TikTok handle, stock diagonal, translucent logo, corner bug (hosted on HuggingFace)</li>
     </ol>
     <div class="btn-row">
       <button id="generate-sample" type="button">Generate sample image</button>
+      <button id="load-v2-set" type="button">Load v2 validation set</button>
       <label class="btn">Pick image files <input id="image-files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden></label>
     </div>
     <ul id="images"></ul>
